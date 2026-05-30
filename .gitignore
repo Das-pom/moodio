@@ -1,0 +1,28 @@
+.DS_Store
+
+# Dependencies
+node_modules/
+*/node_modules/
+
+# Build output
+dist/
+*/dist/
+*.tsbuildinfo
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Runtime state and logs
+logs/
+.pids/
+.vite/
+.workbuddy/
+*.log
+
+# Editor metadata
+.idea/
+.vscode/
+.history/

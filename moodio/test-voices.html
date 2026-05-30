@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html>
+<head><title>Web Speech API 语音列表</title></head>
+<body>
+<h2>可用的中文语音</h2>
+<pre id="zh"></pre>
+<h2>所有语音</h2>
+<pre id="all"></pre>
+<script>
+function loadVoices() {
+  const voices = speechSynthesis.getVoices();
+  const zhVoices = voices.filter(v => v.lang.startsWith('zh'));
+  document.getElementById('zh').textContent = zhVoices.length === 0 
+    ? '没有找到中文语音' 
+    : zhVoices.map((v, i) => `${i}: ${v.name} (${v.lang})${v.default ? ' ★默认' : ''}`).join('\n');
+  document.getElementById('all').textContent = voices.map((v, i) => `${i}: ${v.name} (${v.lang})`).join('\n');
+}
+speechSynthesis.onvoiceschanged = loadVoices;
+loadVoices();
+</script>
+</body>
+</html>
