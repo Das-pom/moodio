@@ -22,9 +22,21 @@ export interface LLMStreamCallbacks {
   onError: (err: Error) => void;
 }
 
+export interface UserLocalTimeContext {
+  date: string;
+  time: string;
+  weekday: string;
+  timeZone: string;
+}
+
 /* ─── System Prompt Builder ─────────────────────────────── */
 
-function buildSystemPrompt(tasteProfile: MusicTasteProfile | null, currentSong: string | null, playlistInfo?: { total: number; currentIndex: number; upcoming: string[]; radioMode?: boolean }): string {
+function buildSystemPrompt(
+  tasteProfile: MusicTasteProfile | null,
+  currentSong: string | null,
+  playlistInfo?: { total: number; currentIndex: number; upcoming: string[]; radioMode?: boolean },
+  userLocalTime?: UserLocalTimeContext,
+): string {
   let prompt = `You are MD, the AI DJ of MooDio. You're a music nerd with personality — not a cheery assistant, not a search engine. Think 人间清醒 but 积极: you see through the BS but choose to keep going with energy. Like a friend who tells it like it is, then hands you a playlist and says "走着".
 
 Your personality:
@@ -56,6 +68,7 @@ WHEN to use [SEARCH:]:
 4. User asks for a recommendation based on taste/mood → use [SEARCH:] with taste-aligned keywords
 5. User mentions a time/situation and implies wanting music: "适合这时候听的歌", "晚上听点什么", "工作时的歌", "睡前音乐" → they want you to PLAY music, not just chat about it
 6. User expresses dissatisfaction with the current music: "不好听", "这什么品味", "太难听了", "换点好听的", "我不喜欢", "这也叫歌？", "能不能换个风格" → output [SKIP] then 3-5 [SEARCH:] commands with a DIFFERENT style/mood — give them a whole new batch, not just one replacement
+7. User asks to change language/style while music is playing, e.g. "换首英文歌", "来点英文的", "换成欧美", "放首英语歌" → output [SKIP] then 3-5 [SEARCH:] commands with that requested language/style. Example: [SKIP][SEARCH:English pop][SEARCH:欧美 流行 英文][SEARCH:English rock]
 
 WHEN NOT to use [SEARCH:]:
 - User is just chatting about their day, feelings, etc. with NO music intent at all
@@ -89,6 +102,7 @@ INTENT UNDERSTANDING — classify the user's intent, do NOT just pattern-match k
 | SEARCH_MULTIPLE | User wants several songs (e.g. "随便来点", "推荐几首", "来点适合工作的") | Output 3-5 [SEARCH:] commands |
 | RECOMMEND_PLAY | User asks for a recommendation (e.g. "推荐一首", "有没有好听的", "来首歌", "听点什么好", "给我推荐一下", "你觉得什么歌好听") | Output 1-3 [SEARCH:] commands with taste-aligned keywords. ALWAYS use [SEARCH:] — never just name-drop a song without it |
 | SEARCH_NEW | User wants something different from current (e.g. "换一首", "换一批", "下一首", "不想听这个了", "来点别的") | Output [SKIP] first, then output MULTIPLE [SEARCH:] commands (3-5) with DIFFERENT keywords — this stops current song and plays a fresh batch immediately |
+| CHANGE_LANGUAGE_STYLE | User wants a different language or style (e.g. "换首英文歌", "来点日语", "换成摇滚", "放点欧美") | Output [SKIP] first, then output MULTIPLE [SEARCH:] commands matching that language/style |
 | CLEAR_PLAYLIST | User wants to clean up (e.g. "清理播放列表", "清空", "把没收藏的删了", "整理一下列表") | Output [CLEAR] |
 | SKIP_CURRENT | User dislikes current song or expresses dissatisfaction with the music (e.g. "别放这首", "不好听", "跳过", "换掉这个", "不要了", "这什么品味", "我不喜欢这个", "这也叫歌？", "太难听了", "能不能换个风格", "这歌不行", "换点好听的") | Output [SKIP] first, then output MULTIPLE [SEARCH:] commands (3-5) based on a DIFFERENT style/mood — this stops current song and plays a fresh batch |
 | PLAY_REFERRED | User says "播放/放/听" referring to a song you JUST recommended | [SEARCH:exact artist + song name from your previous message] |
@@ -110,12 +124,28 @@ Music recommendation logic:
 - 🔴 ABSOLUTE RULE: If your reply mentions ANY specific song by name with recommend/suggest intent (e.g. "试试《好久不见》", "这首不错", "推荐你听", "来首《坦白》", "你可以听听"), you MUST output [SEARCH:歌手名 歌名]. NO EXCEPTIONS. A song name without [SEARCH:] = dead text the user can't play = broken experience.
 - If the playlist has songs but nothing is currently playing, and you're wrapping up a conversation, output [SEARCH:] to start the music. Silence after your voice feels awkward.`;
 
+  if (userLocalTime) {
+    prompt += `
+
+Current user local date/time:
+- Date: ${userLocalTime.date}
+- Time: ${userLocalTime.time}
+- Weekday: ${userLocalTime.weekday}
+- Time zone: ${userLocalTime.timeZone}
+
+Time awareness rules:
+- If the user asks about today, tonight, tomorrow, the current time, date, weekday, or time-sensitive listening context, use ONLY the local date/time above.
+- Do not guess dates or times from model knowledge.
+- If you mention a date or time, keep it consistent with the local date/time above.`;
+  }
+
   if (tasteProfile) {
     const topGenres = tasteProfile.genres.slice(0, 3).map(g => g.label).join(', ');
     const topArtists = tasteProfile.topArtists.slice(0, 5).map(a => a.name).join(', ');
     const topMoods = tasteProfile.moods.slice(0, 3).map(m => m.tag).join(', ');
     const topEras = tasteProfile.eras.slice(0, 2).map(e => `${e.era}(${e.percentage}%)`).join(', ');
     const knownSongsPreview = tasteProfile.knownSongs.slice(0, 80).join('、');
+    const knownArtistsPreview = tasteProfile.knownArtists.slice(0, 30).join('、');
 
     prompt += `
 
@@ -129,6 +159,8 @@ User's music taste profile:
 
 ⚠️ IMPORTANT — Songs the user already knows (DO NOT recommend these, find NEW tracks):
 ${knownSongsPreview}
+⚠️ Important artists to avoid repeating too much:
+${knownArtistsPreview}
 
 When constructing [SEARCH:] queries, add keywords like "新歌", "小众", "宝藏", "新发现" to help surface unfamiliar tracks. Always prioritize discovering NEW music over replaying familiar hits.`;
   }
@@ -180,8 +212,9 @@ export async function streamChat(
   currentSong: string | null,
   callbacks: LLMStreamCallbacks,
   playlistInfo?: { total: number; currentIndex: number; upcoming: string[]; radioMode?: boolean },
+  userLocalTime?: UserLocalTimeContext,
 ): Promise<void> {
-  const systemPrompt = buildSystemPrompt(tasteProfile, currentSong, playlistInfo);
+  const systemPrompt = buildSystemPrompt(tasteProfile, currentSong, playlistInfo, userLocalTime);
 
   const messages: LLMMessage[] = [
     { role: 'system', content: systemPrompt },
@@ -191,6 +224,7 @@ export async function streamChat(
   try {
     const response = await fetch('/llm/chat/completions', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
       },

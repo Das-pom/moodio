@@ -57,6 +57,10 @@ export interface MusicTasteProfile {
   tagCloud: string[];
   /** Song names the user has already heard (for exclusion in recommendations) */
   knownSongs: string[];
+  /** Stronger song identity keys in the form `title::artist1|artist2` */
+  knownSongKeys: string[];
+  /** Artists that appear frequently in the user's history */
+  knownArtists: string[];
   /** Analysis timestamp */
   analyzedAt: number;
 }
@@ -116,6 +120,22 @@ function timestampToEra(ts: number): string {
   if (year < 2015) return '10年代初';
   if (year < 2020) return '10年代末';
   return '20年代';
+}
+
+function normalizeText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^\u4e00-\u9fa5a-z0-9]+/gi, '')
+    .trim();
+}
+
+function buildSongKey(name: string, artists: string[]): string {
+  const normalizedArtists = artists
+    .map(normalizeText)
+    .filter(Boolean)
+    .sort()
+    .join('|');
+  return `${normalizeText(name)}::${normalizedArtists}`;
 }
 
 /* ─── Analysis Engine ──────────────────────────────────── */
@@ -274,6 +294,15 @@ export async function analyzeMusicTaste(uid: number): Promise<MusicTasteProfile>
   if (topArtistName) personality += `，${topArtistName}忠实听众`;
   if (topEra && topEra !== '未知') personality += `，${topEra}记忆守护者`;
 
+  const knownArtistNames = [...new Set(
+    allSongs.flatMap(s => (s.ar ?? []).map(a => a.name)).filter(Boolean)
+  )].slice(0, 120);
+
+  const knownSongKeys = allSongs
+    .map(s => buildSongKey(s.name, (s.ar ?? []).map(a => a.name)))
+    .filter(Boolean)
+    .slice(0, 200);
+
   // Collect known song names for recommendation exclusion
   const knownSongs = allSongs
     .map(s => s.name)
@@ -289,6 +318,8 @@ export async function analyzeMusicTaste(uid: number): Promise<MusicTasteProfile>
     personality,
     tagCloud,
     knownSongs,
+    knownSongKeys,
+    knownArtists: knownArtistNames,
     analyzedAt: Date.now(),
   };
 }

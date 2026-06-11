@@ -5,8 +5,16 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "gateway": "node server/gateway.mjs",
+    "agent": "node server/agent.mjs",
+    "render:start": "node server/render-start.mjs",
+    "serve": "npm run build && node server/gateway.mjs",
     "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "guard:start": "python3 scripts/change_guard.py start",
+    "guard:status": "python3 scripts/change_guard.py status",
+    "guard:verify": "python3 scripts/change_guard.py verify",
+    "guard:drop": "python3 scripts/change_guard.py drop"
   },
   "dependencies": {
     "react": "^18.3.1",

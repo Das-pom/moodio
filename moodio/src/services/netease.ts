@@ -37,19 +37,21 @@ export interface LyricLine {
   text: string;
 }
 
-/** Generic fetch wrapper — includes login cookie as query param for authentication */
-async function apiFetch<T>(endpoint: string, params: Record<string, string> = {}, signal?: AbortSignal): Promise<T> {
+/** Generic fetch wrapper — auth is handled by the gateway HttpOnly session cookie. */
+async function apiFetch<T>(
+  endpoint: string,
+  params: Record<string, string> = {},
+  signal?: AbortSignal,
+  method: 'GET' | 'POST' = 'GET',
+): Promise<T> {
   const url = new URL(`${BASE_URL}${endpoint}`, window.location.origin);
   Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
 
-  // Attach login cookie from localStorage so the backend can authenticate
-  // NeteaseCloudMusicApi reads ?cookie=xxx and uses it for auth
-  const cookie = loadCookie();
-  if (cookie) {
-    url.searchParams.set('cookie', cookie);
-  }
-
-  const res = await fetch(url.toString(), { signal });
+  const res = await fetch(url.toString(), {
+    method,
+    signal,
+    credentials: 'include',
+  });
   if (!res.ok) throw new Error(`API error: ${res.status} ${res.statusText}`);
   return res.json() as Promise<T>;
 }
@@ -115,16 +117,37 @@ interface UserAccountResponse {
   profile: UserProfile;
 }
 
+export interface AuthStatusResponse {
+  ok: boolean;
+  hasSession: boolean;
+  hasCookieSession?: boolean;
+  hasHeaderSession?: boolean;
+  loggedIn: boolean;
+  code?: number;
+  userId?: number | null;
+  nickname?: string | null;
+  error?: string;
+}
+
 export interface PlaylistItem {
   id: number;
   name: string;
   coverImgUrl: string;
   trackCount: number;
-  creator: { nickname: string };
+  creator: { nickname: string; userId?: number };
 }
 
 interface PlaylistResponse { code: number; playlist: PlaylistItem[] }
 interface LikelistResponse { code: number; ids: number[] }
+interface LikeSongResponse { code: number; message?: string }
+interface PlaylistCreateResponse { code: number; id?: number; playlist?: PlaylistItem; message?: string }
+interface PlaylistTracksUpdateResponse {
+  code?: number;
+  message?: string;
+  body?: { code?: number; message?: string };
+}
+
+export const MOODIO_PLAYLIST_NAME = '你的MooDio';
 
 /** Find the current lyric line index based on playback time (seconds) */
 export function findCurrentLyricIndex(lyrics: LyricLine[], currentTime: number): number {
@@ -160,17 +183,25 @@ export async function createQRCode(key: string): Promise<string> {
 }
 
 /** Check QR code scan status */
-export async function checkQRStatus(key: string): Promise<{ code: number; cookie?: string }> {
+export async function checkQRStatus(key: string): Promise<{ code: number }> {
   const data = await apiFetch<QRCheckResponse>('/login/qr/check', {
     key,
     timestamp: String(Date.now()),
   });
-  return { code: data.code, cookie: data.cookie };
+  return { code: data.code };
 }
 
 /** Get current logged-in user account info */
 export async function getUserAccount(signal?: AbortSignal): Promise<UserAccountResponse> {
   return apiFetch<UserAccountResponse>('/user/account', { timestamp: String(Date.now()) }, signal);
+}
+
+export async function getAuthStatus(): Promise<AuthStatusResponse> {
+  const res = await fetch('/auth/status', {
+    credentials: 'include',
+  });
+  if (!res.ok) throw new Error(`Auth status failed: ${res.status} ${res.statusText}`);
+  return res.json() as Promise<AuthStatusResponse>;
 }
 
 /** Get user playlists */
@@ -185,20 +216,102 @@ export async function getLikelist(uid: number): Promise<number[]> {
   return data.ids ?? [];
 }
 
-/* ─── Cookie helpers ──────────────────────────────────── */
+/** Add/remove a song from the logged-in user's NetEase liked songs */
+export async function setSongLiked(id: number, uid: number, liked: boolean): Promise<LikeSongResponse> {
+  return apiFetch<LikeSongResponse>('/song/like', {
+    id: String(id),
+    uid: String(uid),
+    like: String(liked),
+    timestamp: String(Date.now()),
+  });
+}
 
-const COOKIE_KEY = 'netease_cookie';
+function getResponseCode(response: PlaylistTracksUpdateResponse): number | undefined {
+  return response.body?.code ?? response.code;
+}
 
-export function saveCookie(cookie: string) {
-  localStorage.setItem(COOKIE_KEY, cookie);
+function getResponseMessage(response: PlaylistTracksUpdateResponse): string | undefined {
+  return response.body?.message ?? response.message;
+}
+
+function findMoodioPlaylist(playlists: PlaylistItem[], uid: number): PlaylistItem | undefined {
+  return playlists.find((playlist) =>
+    playlist.name === MOODIO_PLAYLIST_NAME &&
+    (playlist.creator.userId === uid || playlist.creator.userId === undefined),
+  );
+}
+
+/** Get or create the fixed NetEase playlist used by MooDio favorites */
+export async function getOrCreateMoodioPlaylist(uid: number): Promise<PlaylistItem> {
+  const existing = findMoodioPlaylist(await getUserPlaylists(uid), uid);
+  if (existing) return existing;
+
+  const created = await apiFetch<PlaylistCreateResponse>('/playlist/create', {
+    name: MOODIO_PLAYLIST_NAME,
+    type: 'NORMAL',
+    timestamp: String(Date.now()),
+  }, undefined, 'POST');
+
+  if (created.code !== 200) {
+    throw new Error(created.message ?? `NetEase playlist create API returned ${created.code}`);
+  }
+  if (created.playlist) return created.playlist;
+  if (typeof created.id === 'number') {
+    return {
+      id: created.id,
+      name: MOODIO_PLAYLIST_NAME,
+      coverImgUrl: '',
+      trackCount: 0,
+      creator: { nickname: '', userId: uid },
+    };
+  }
+
+  const refreshed = findMoodioPlaylist(await getUserPlaylists(uid), uid);
+  if (refreshed) return refreshed;
+  throw new Error(`NetEase playlist "${MOODIO_PLAYLIST_NAME}" was not found after creation`);
+}
+
+/** Add/remove one song from a NetEase playlist */
+export async function updatePlaylistTrack(playlistId: number, songId: number, op: 'add' | 'del'): Promise<PlaylistTracksUpdateResponse> {
+  return apiFetch<PlaylistTracksUpdateResponse>('/playlist/tracks', {
+    op,
+    pid: String(playlistId),
+    tracks: String(songId),
+    timestamp: String(Date.now()),
+  }, undefined, 'POST');
+}
+
+/** Mirror a MooDio favorite to the fixed NetEase playlist */
+export async function syncMoodioPlaylistTrack(songId: number, uid: number, liked: boolean): Promise<void> {
+  const playlist = await getOrCreateMoodioPlaylist(uid);
+  const tracks = await getPlaylistTracks(playlist.id, 1000).catch(() => [] as SongDetail[]);
+  const alreadyInPlaylist = tracks.some((song) => song.id === songId);
+
+  if ((liked && alreadyInPlaylist) || (!liked && !alreadyInPlaylist)) return;
+
+  const result = await updatePlaylistTrack(playlist.id, songId, liked ? 'add' : 'del');
+  const code = getResponseCode(result);
+  if (code !== 200) {
+    throw new Error(getResponseMessage(result) ?? `NetEase playlist tracks API returned ${code ?? 'unknown'}`);
+  }
+}
+
+/* ─── Session helpers ─────────────────────────────────── */
+
+export function saveCookie(_cookie: string) {
+  // Kept for compatibility. NetEase credentials are now stored server-side in
+  // an HttpOnly session cookie by the gateway, never in browser localStorage.
 }
 
 export function loadCookie(): string {
-  return localStorage.getItem(COOKIE_KEY) ?? '';
+  return '';
 }
 
 export function clearCookie() {
-  localStorage.removeItem(COOKIE_KEY);
+  void fetch('/auth/logout', {
+    method: 'POST',
+    credentials: 'include',
+  }).catch(() => {});
 }
 
 /* ─── Taste Analysis types ─────────────────────────────── */

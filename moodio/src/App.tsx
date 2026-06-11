@@ -6,14 +6,16 @@ import {
   searchSongs,
   getSongUrl,
   getLyric,
+  getSongDetails,
   getQRKey,
   createQRCode,
   checkQRStatus,
+  getAuthStatus,
   getUserAccount,
   getUserPlaylists,
   getLikelist as _getLikelist,
-  saveCookie,
-  loadCookie,
+  MOODIO_PLAYLIST_NAME,
+  syncMoodioPlaylistTrack,
   clearCookie,
   type SearchSong,
   type LyricLine,
@@ -21,7 +23,18 @@ import {
   type PlaylistItem as _PlaylistItem,
   findCurrentLyricIndex,
 } from './services/netease';
-import { speak as ttsSpeak, stop as ttsStop, registerMainAudio, isSpeaking as ttsIsSpeaking, preloadToken } from './services/tts';
+import {
+  speak as ttsSpeak,
+  stop as ttsStop,
+  registerMainAudio,
+  isSpeaking as ttsIsSpeaking,
+  preloadToken,
+  primeSpeechPlayback,
+  startSpeechStream,
+  duckMainAudioForSpeech,
+  type SpeechStreamController,
+} from './services/tts';
+import { speakScene } from './services/voiceOrchestrator';
 import { generateTransition } from './services/djTransition';
 import {
   analyzeMusicTaste,
@@ -31,32 +44,339 @@ import {
   streamChat,
   formatChatHistory,
   extractSearchCommands,
+  type UserLocalTimeContext,
 } from './services/llm';
-import { refillQueue } from './services/radioEngine';
+import {
+  getMoodioAlarms,
+  saveMoodioAlarm,
+  setMoodioAlarmEnabled,
+  subscribeToMoodioAgent,
+  type AlarmFiredPayload,
+  type AlarmUpdatedPayload,
+  type MoodioAlarm,
+  type MoodioAgentEvent,
+  type WakeWordPayload,
+} from './services/moodioAgent';
+import {
+  refillQueue,
+  recordPlayback,
+  recordTrackFeedback,
+  removeTrackFeedback,
+  recordTrackFeedbackBatch,
+  isCompilationLikeSong,
+} from './services/radioEngine';
+import { PlayerCard as PlayerCardView } from './components/player/PlayerCard';
+import { ChatPanel as ChatPanelView } from './components/chat/ChatPanel';
+import { QRLoginModal as QRLoginModalView } from './components/modals/QRLoginModal';
+import { TasteProfileModal as TasteProfileModalView } from './components/modals/TasteProfileModal';
+import { getGreetingText } from './config/voiceManifest';
+import { useGreeting } from './hooks/useGreeting';
+import { useMessageIds } from './hooks/useMessageIds';
+import { usePersistedPlaylist } from './hooks/usePersistedPlaylist';
+import { useSpeechMetricsLoop } from './hooks/useSpeechMetricsLoop';
+import { useVoiceInput, type VoiceInputPhase } from './hooks/useVoiceInput';
 
 /* ─── Helpers ─────────────────────────────────────────── */
-function pad2(n: number): string { return n.toString().padStart(2, '0'); }
-function getDayShort(d: Date): string { return ['SUN','MON','TUE','WED','THU','FRI','SAT'][d.getDay()]; }
-function getMonthShort(d: Date): string { return ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'][d.getMonth()]; }
-function formatTime(s: number): string { return `${Math.floor(s/60)}:${pad2(Math.floor(s%60))}`; }
+const SILENT_AUDIO_DATA_URL = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABAAZGF0YQAAAAA=';
 
-/** Replace dark/invisible emoji on black background with bright alternatives */
-function sanitizeEmoji(text: string): string {
-  const DARK_EMOJI_MAP: Record<string, string> = {
-    '🖤': '💜', '🌑': '🌙', '⛔': '🚫', '🏴': '🏳️',
-    '🔚': '🏁', '💾': '💿', '🔌': '⚡', '🕳️': '🌀',
-    '⬛': '🟪', '♠️': '♣️', '🪨': '💎', '🦨': '🐾',
-    '📑': '📝', '⛓️': '🔗', '🛢️': '🛢️',
+function pad2(n: number): string { return n.toString().padStart(2, '0'); }
+
+function getUserLocalTimeContext(date: Date = new Date()): UserLocalTimeContext {
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'local';
+  const weekday = new Intl.DateTimeFormat('zh-CN', { weekday: 'long' }).format(date);
+
+  return {
+    date: `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`,
+    time: `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`,
+    weekday,
+    timeZone,
   };
-  return text.replace(/[\u{1F000}-\u{1FAFF}]/gu, (emoji) => {
-    return DARK_EMOJI_MAP[emoji] || emoji;
+}
+
+function normalizeTrackText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^\u4e00-\u9fa5a-z0-9]+/gi, '')
+    .trim();
+}
+
+function buildSongKey(song: SearchSong): string {
+  const artists = (song.artists ?? [])
+    .map(artist => normalizeTrackText(artist?.name ?? ''))
+    .filter(Boolean)
+    .sort()
+    .join('|');
+  return `${normalizeTrackText(song.name)}::${artists}`;
+}
+
+function filterUniqueSongs(songs: SearchSong[], existingItems: PlaylistItem[]): SearchSong[] {
+  const seen = new Set(existingItems.map(item => buildSongKey(item.song)));
+  const uniqueSongs: SearchSong[] = [];
+
+  for (const song of songs) {
+    const key = buildSongKey(song);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueSongs.push(song);
+  }
+
+  return uniqueSongs;
+}
+
+async function enrichSongMetadata(song: SearchSong): Promise<SearchSong> {
+  if (song.album?.picUrl) return song;
+
+  try {
+    const [detail] = await getSongDetails([song.id]);
+    if (!detail) return song;
+
+    return {
+      id: detail.id,
+      name: detail.name || song.name,
+      artists: (detail.ar?.length ? detail.ar : song.artists).map((artist) => ({
+        id: artist.id,
+        name: artist.name,
+      })),
+      album: {
+        id: detail.al?.id ?? song.album?.id ?? 0,
+        name: detail.al?.name ?? song.album?.name ?? '',
+        picUrl: detail.al?.picUrl ?? song.album?.picUrl,
+      },
+      duration: detail.dt ?? song.duration,
+    };
+  } catch {
+    return song;
+  }
+}
+
+type SearchMode = 'artist' | 'song' | 'discovery';
+
+interface SearchPlan {
+  query: string;
+  mode: SearchMode;
+}
+
+interface LocalMusicCommand {
+  searches: string[];
+  hasSkip: boolean;
+  hasClear: boolean;
+  markCurrentDisliked: boolean;
+}
+
+const DISCOVERY_QUERY_RE = /英文|英语|欧美|english|western|外文|日语|日本|japanese|韩语|韩国|korean|粤语|摇滚|rock|流行|pop|民谣|folk|电子|electronic|edm|爵士|jazz|说唱|rap|hip.?hop|r&b|rb|独立|indie|lofi|chill|轻音乐|纯音乐|小众|宝藏|新歌|新发现|推荐|工作|助眠|放松|治愈/i;
+const ENGLISH_QUERY_RE = /英文|英语|欧美|english|western|外文/i;
+const NEGATIVE_MUSIC_RE = /不好听|难听|不喜欢|别放|不要|不想听|换掉|这歌不行|什么品味|太难听|跳过这个|别来这个/i;
+const CHANGE_MUSIC_RE = /换|切|下一|next|skip|来点别的|换一首|换首|换一批|换成/i;
+const MUSIC_REQUEST_RE = /播放|播|放|听|来首|来点|推荐|换|下一首|整一首|音乐|歌曲|歌\b|song|music/i;
+
+function uniqueStrings(values: string[]): string[] {
+  return [...new Set(values.map(value => value.trim()).filter(Boolean))];
+}
+
+function buildLanguageStyleQueries(text: string): string[] {
+  const queries: string[] = [];
+
+  if (ENGLISH_QUERY_RE.test(text)) {
+    queries.push('English pop', '欧美 流行 英文', 'English rock', '欧美 R&B 英文');
+  }
+  if (/摇滚|rock/i.test(text)) queries.push('rock 新发现', '欧美 rock', '摇滚 经典');
+  if (/爵士|jazz/i.test(text)) queries.push('jazz vocal', '爵士 放松', 'smooth jazz');
+  if (/电子|edm|electronic/i.test(text)) queries.push('electronic chill', '电子 新歌', 'EDM');
+  if (/说唱|rap|hip.?hop/i.test(text)) queries.push('hip hop', 'rap new', '说唱 新歌');
+  if (/日语|日本|japanese/i.test(text)) queries.push('J-pop', '日语 流行', '日本 rock');
+  if (/韩语|韩国|korean|k-pop/i.test(text)) queries.push('K-pop', '韩语 流行', '韩国 R&B');
+  if (/粤语/i.test(text)) queries.push('粤语 新歌', '粤语 流行', '粤语 经典');
+
+  return uniqueStrings(queries);
+}
+
+function shuffleStrings(values: string[]): string[] {
+  const result = [...values];
+  for (let i = result.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+function buildAlternativeStyleQueries(text: string): string[] {
+  const alternatives = [
+    '流行 新发现',
+    'indie pop 新发现',
+    'R&B 放松',
+    '电子 chill',
+    '摇滚 新发现',
+    '民谣 温暖',
+    '粤语 流行',
+    '轻音乐 放松',
+  ];
+
+  const dislikedPatterns: RegExp[] = [];
+  if (/说唱|rap|hip.?hop/i.test(text)) dislikedPatterns.push(/说唱|rap|hip.?hop/i);
+  if (ENGLISH_QUERY_RE.test(text)) dislikedPatterns.push(/英文|英语|欧美|english|western/i);
+  if (/摇滚|rock/i.test(text)) dislikedPatterns.push(/摇滚|rock/i);
+  if (/电子|edm|electronic/i.test(text)) dislikedPatterns.push(/电子|edm|electronic/i);
+  if (/爵士|jazz/i.test(text)) dislikedPatterns.push(/爵士|jazz/i);
+  if (/日语|日本|japanese|j-pop/i.test(text)) dislikedPatterns.push(/日语|日本|japanese|j-pop/i);
+  if (/韩语|韩国|korean|k-pop/i.test(text)) dislikedPatterns.push(/韩语|韩国|korean|k-pop/i);
+  if (/粤语/i.test(text)) dislikedPatterns.push(/粤语/i);
+
+  const filtered = alternatives.filter(query =>
+    dislikedPatterns.every(pattern => !pattern.test(query)),
+  );
+  return shuffleStrings(filtered.length > 0 ? filtered : alternatives).slice(0, 4);
+}
+
+function inferLocalMusicCommand(userText: string): LocalMusicCommand | null {
+  const text = userText.trim();
+  if (!text) return null;
+
+  const hasClear = /清理|清空|整理.*播放列表|把没收藏.*删|删除.*没收藏/i.test(text);
+  if (hasClear) {
+    return { searches: [], hasSkip: false, hasClear: true, markCurrentDisliked: false };
+  }
+
+  const styleQueries = buildLanguageStyleQueries(text);
+  const hasMusicIntent = MUSIC_REQUEST_RE.test(text) || styleQueries.length > 0;
+  if (!hasMusicIntent) return null;
+
+  const hasSkip = CHANGE_MUSIC_RE.test(text) || NEGATIVE_MUSIC_RE.test(text);
+  const isNegativeMusicIntent = NEGATIVE_MUSIC_RE.test(text);
+  const searches = isNegativeMusicIntent
+    ? buildAlternativeStyleQueries(text)
+    : styleQueries.length > 0
+    ? styleQueries
+    : ['新歌 小众 推荐', '流行 新发现', '宝藏歌曲'];
+
+  return {
+    searches,
+    hasSkip,
+    hasClear: false,
+    markCurrentDisliked: NEGATIVE_MUSIC_RE.test(text),
+  };
+}
+
+function inferSearchMode(query: string): SearchMode {
+  const trimmed = query.trim();
+  const parts = trimmed.split(/\s+/).filter(Boolean);
+  if (DISCOVERY_QUERY_RE.test(trimmed)) return 'discovery';
+  if (parts.length === 1) return 'artist';
+  return 'song';
+}
+
+function expandSearchPlans(queries: string[]): SearchPlan[] {
+  const plans: SearchPlan[] = [];
+
+  for (const query of queries) {
+    const expanded = buildLanguageStyleQueries(query);
+    const queryList = expanded.length > 0 ? expanded : [query];
+    for (const item of queryList) {
+      plans.push({ query: item, mode: inferSearchMode(item) });
+    }
+  }
+
+  const seen = new Set<string>();
+  return plans.filter(plan => {
+    const key = `${plan.mode}:${plan.query.toLowerCase()}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
   });
+}
+
+function scoreDiscoveryCandidate(song: SearchSong, query: string): number {
+  const queryKey = normalizeTrackText(query);
+  const title = song.name;
+  const titleKey = normalizeTrackText(title);
+  const artistNames = song.artists.map(artist => artist.name).join(' ');
+  const artistKey = normalizeTrackText(artistNames);
+  const wantsEnglish = ENGLISH_QUERY_RE.test(query);
+  let score = 0;
+
+  for (const token of query.split(/\s+/).map(normalizeTrackText).filter(Boolean)) {
+    if (titleKey.includes(token)) score += 3;
+    if (artistKey.includes(token)) score += 2;
+  }
+
+  if (wantsEnglish) {
+    if (/[a-z]/i.test(title)) score += 10;
+    if (/[a-z]/i.test(artistNames)) score += 5;
+    if (/[\u4e00-\u9fa5]/.test(title)) score -= 8;
+    if (/[\u4e00-\u9fa5]/.test(artistNames)) score -= 3;
+  }
+
+  if (titleKey && queryKey.includes(titleKey)) score += 4;
+  return score;
+}
+
+function pickSongForSearchPlan(songs: SearchSong[], plan: SearchPlan): SearchSong | null {
+  if (songs.length === 0) return null;
+
+  if (plan.mode === 'artist') {
+    const artistKeyword = plan.query.toLowerCase();
+    return songs.find(song =>
+      song.artists.some(artist => {
+        const name = artist.name.toLowerCase();
+        return name.includes(artistKeyword) || artistKeyword.includes(name);
+      })
+    ) ?? songs[0];
+  }
+
+  if (plan.mode === 'song') {
+    const parts = plan.query.trim().split(/\s+/);
+    const artistKeyword = parts[0]?.toLowerCase() ?? '';
+    const songKeyword = parts.slice(1).join(' ').toLowerCase();
+    return [...songs].sort((a, b) => {
+      const aArtistMatch = a.artists.some(artist => artist.name.toLowerCase().includes(artistKeyword)) ? 1 : 0;
+      const bArtistMatch = b.artists.some(artist => artist.name.toLowerCase().includes(artistKeyword)) ? 1 : 0;
+      if (aArtistMatch !== bArtistMatch) return bArtistMatch - aArtistMatch;
+      const aNameMatch = songKeyword && a.name.toLowerCase().includes(songKeyword) ? 1 : 0;
+      const bNameMatch = songKeyword && b.name.toLowerCase().includes(songKeyword) ? 1 : 0;
+      return bNameMatch - aNameMatch;
+    })[0] ?? null;
+  }
+
+  return [...songs]
+    .sort((a, b) => scoreDiscoveryCandidate(b, plan.query) - scoreDiscoveryCandidate(a, plan.query))
+    [0] ?? null;
+}
+
+function pickRandomSongForSearchPlan(songs: SearchSong[], plan: SearchPlan): SearchSong | null {
+  if (songs.length === 0) return null;
+  if (plan.mode === 'song') return pickSongForSearchPlan(songs, plan);
+
+  const ranked = plan.mode === 'artist'
+    ? songs.filter(song =>
+        song.artists.some(artist => {
+          const name = artist.name.toLowerCase();
+          const artistKeyword = plan.query.toLowerCase();
+          return name.includes(artistKeyword) || artistKeyword.includes(name);
+        }),
+      )
+    : [...songs].sort((a, b) => scoreDiscoveryCandidate(b, plan.query) - scoreDiscoveryCandidate(a, plan.query));
+
+  const pool = (ranked.length > 0 ? ranked : songs).slice(0, Math.min(8, songs.length));
+  return pickRandom(pool);
 }
 
 /* ─── Playlist types ───────────────────────────────────── */
 interface PlaylistItem {
   song: SearchSong;
   liked: boolean; // ❤️ favorited — protected from clear
+}
+
+interface PlaybackOptions {
+  /** Stop any MD speech before starting music. Used for direct user playback. */
+  stopSpeech?: boolean;
+  /** Wait until current MD speech finishes before fetching/playing. */
+  waitForSpeech?: boolean;
+  /** If MD is speaking, keep music at ducked volume and let speech restore it. */
+  duckDuringSpeech?: boolean;
+}
+
+interface SearchPlaybackOptions extends PlaybackOptions {
+  /** Randomize discovery picks from the strongest search results. */
+  randomizeResults?: boolean;
 }
 
 /* ─── Chat types ──────────────────────────────────────── */
@@ -72,604 +392,302 @@ interface ChatMessage {
 }
 
 const INITIAL_CHAT: ChatMessage[] = [
-  { id: 0, sender: 'md' as const, text: '来了您内，今儿咋样？', time: '' },
+  { id: 0, sender: 'md' as const, text: getGreetingText(), time: '' },
 ];
 
-/* ─── Waveform ────────────────────────────────────────── */
-function WaveformBars({ playing }: { playing: boolean }) {
-  const bars = useRef(
-    Array.from({ length: 40 }, (_, i) => {
-      const base = Math.sin(i * 0.5) * 0.5 + 0.5;
-      return base * (Math.random() * 0.4 + 0.6);
-    })
-  );
-  return (
-    <div className="flex items-end gap-[1px] h-8 w-full px-1">
-      {bars.current.map((h, i) => (
-        <div
-          key={i}
-          className={`flex-1 bg-white rounded-[1px] ${playing ? 'wave-bar' : ''}`}
-          style={{
-            height: `${Math.max(2, h * 28)}px`,
-            minHeight: '2px',
-            animationDelay: `${(i % 8) * 0.1}s`,
-            opacity: playing ? 0.7 + h * 0.3 : 0.3,
-          }}
-        />
-      ))}
-    </div>
-  );
-}
+type AlarmTimeSlot = 'early_morning' | 'morning' | 'day' | 'afternoon' | 'evening' | 'night' | 'late_night';
 
-/* ─── Marquee text for long song names ──────────────── */
-function MarqueeText({ text, className = '' }: { text: string; className?: string }) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const contentRef = useRef<HTMLSpanElement>(null);
-  const [shouldScroll, setShouldScroll] = useState(false);
-
-  useEffect(() => {
-    const check = () => {
-      if (containerRef.current && contentRef.current) {
-        setShouldScroll(contentRef.current.scrollWidth > containerRef.current.clientWidth);
-      }
-    };
-    check();
-    // Re-check when text changes
-    const observer = new ResizeObserver(check);
-    if (containerRef.current) observer.observe(containerRef.current);
-    return () => observer.disconnect();
-  }, [text]);
-
-  return (
-    <div ref={containerRef} className="marquee-container">
-      <span
-        ref={contentRef}
-        className={`marquee-content ${shouldScroll ? 'scrolling' : ''} ${className}`}
-      >
-        {shouldScroll ? `${text}    ·    ${text}    ·    ` : text}
-      </span>
-    </div>
-  );
-}
-
-/* ─── Control buttons ─────────────────────────────────── */
-const ControlButton = React.forwardRef<HTMLButtonElement, {
-  label: string; icon: React.ReactNode; active?: boolean; onClick?: () => void;
-}>(function ControlButton({ label, icon, active = false, onClick }, ref) {
-  return (
-    <button ref={ref} onClick={onClick} title={label}
-      className={`flex items-center justify-center w-9 h-9 rounded-md transition-all
-        ${active
-          ? 'bg-white/15 text-white border border-white/30'
-          : 'bg-transparent text-white/60 border border-transparent hover:text-white hover:bg-white/10'
-        }`}>
-      {icon}
-    </button>
-  );
-});
-
-function PlayPauseButton({ isPlaying, onClick }: { isPlaying: boolean; onClick: () => void }) {
-  return (
-    <button onClick={onClick}
-      className="flex items-center justify-center w-12 h-12 rounded-full bg-white/10 border-2 border-white text-white hover:bg-white/20 transition-all">
-      {isPlaying
-        ? <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><rect x="3" y="2" width="3.5" height="12" rx="1"/><rect x="9.5" y="2" width="3.5" height="12" rx="1"/></svg>
-        : <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><polygon points="4,2 14,8 4,14"/></svg>
-      }
-    </button>
-  );
-}
-
-/* ─── Lyrics display with waveform background ───────── */
-function LyricsDisplay({ lyrics, currentIdx, playing }: {
-  lyrics: LyricLine[]; currentIdx: number; playing: boolean;
-}) {
-  const prev = Math.max(0, currentIdx - 1);
-  const next = Math.min(lyrics.length - 1, currentIdx + 1);
-  const visible = [...new Set([prev, currentIdx, next])].filter(i => i >= 0);
-
-  return (
-    <div className="relative flex flex-col items-center justify-center h-[150px] py-2 gap-1.5 overflow-hidden rounded-lg">
-      {/* Waveform as semi-transparent background */}
-      <div className="absolute inset-0 flex items-end opacity-20 pointer-events-none">
-        <WaveformBars playing={playing} />
-      </div>
-
-      {/* Lyrics */}
-      {lyrics.length === 0 ? (
-        <span className="font-dot text-white/20 text-sm relative z-10">♪</span>
-      ) : (
-        <div className="relative z-10 flex flex-col items-center gap-1 overflow-hidden">
-          {visible.map(idx => (
-            <p key={idx}
-              className={`font-dot text-center transition-all duration-500 ${
-                idx === currentIdx ? 'text-white text-base opacity-100' : 'text-white/30 text-xs opacity-40'
-              }`}>
-              {lyrics[idx].text}
-            </p>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/* ─── LED Dot-Matrix font ─────────────────────────────── */
-const DOT_MATRIX: Record<string, number[][]> = {
-  '0': [[0,1,1,1,0],[1,0,0,0,1],[1,0,0,1,1],[1,0,1,0,1],[1,1,0,0,1],[1,0,0,0,1],[0,1,1,1,0]],
-  '1': [[0,0,1,0,0],[0,1,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,1,1,1,0]],
-  '2': [[0,1,1,1,0],[1,0,0,0,1],[0,0,0,0,1],[0,0,0,1,0],[0,0,1,0,0],[0,1,0,0,0],[1,1,1,1,1]],
-  '3': [[1,1,1,1,0],[0,0,0,0,1],[0,0,0,0,1],[0,1,1,1,0],[0,0,0,0,1],[0,0,0,0,1],[1,1,1,1,0]],
-  '4': [[0,0,0,1,0],[0,0,1,1,0],[0,1,0,1,0],[1,0,0,1,0],[1,1,1,1,1],[0,0,0,1,0],[0,0,0,1,0]],
-  '5': [[1,1,1,1,1],[1,0,0,0,0],[1,1,1,1,0],[0,0,0,0,1],[0,0,0,0,1],[1,0,0,0,1],[0,1,1,1,0]],
-  '6': [[0,0,1,1,0],[0,1,0,0,0],[1,0,0,0,0],[1,1,1,1,0],[1,0,0,0,1],[1,0,0,0,1],[0,1,1,1,0]],
-  '7': [[1,1,1,1,1],[0,0,0,0,1],[0,0,0,1,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0]],
-  '8': [[0,1,1,1,0],[1,0,0,0,1],[1,0,0,0,1],[0,1,1,1,0],[1,0,0,0,1],[1,0,0,0,1],[0,1,1,1,0]],
-  '9': [[0,1,1,1,0],[1,0,0,0,1],[1,0,0,0,1],[0,1,1,1,1],[0,0,0,0,1],[0,0,0,1,0],[0,1,1,0,0]],
-  ':': [[0,0,0,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,0,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,0,0,0]],
-  ' ': [[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0],[0,0,0,0,0]],
-  'A': [[0,1,1,1,0],[1,0,0,0,1],[1,0,0,0,1],[1,1,1,1,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1]],
-  'B': [[1,1,1,1,0],[1,0,0,0,1],[1,0,0,0,1],[1,1,1,1,0],[1,0,0,0,1],[1,0,0,0,1],[1,1,1,1,0]],
-  'C': [[0,1,1,1,0],[1,0,0,0,1],[1,0,0,0,0],[1,0,0,0,0],[1,0,0,0,0],[1,0,0,0,1],[0,1,1,1,0]],
-  'D': [[1,1,1,0,0],[1,0,0,1,0],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,1,0],[1,1,1,0,0]],
-  'E': [[1,1,1,1,1],[1,0,0,0,0],[1,0,0,0,0],[1,1,1,1,0],[1,0,0,0,0],[1,0,0,0,0],[1,1,1,1,1]],
-  'F': [[1,1,1,1,1],[1,0,0,0,0],[1,0,0,0,0],[1,1,1,1,0],[1,0,0,0,0],[1,0,0,0,0],[1,0,0,0,0]],
-  'G': [[0,1,1,1,0],[1,0,0,0,1],[1,0,0,0,0],[1,0,1,1,1],[1,0,0,0,1],[1,0,0,0,1],[0,1,1,1,0]],
-  'H': [[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[1,1,1,1,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1]],
-  'I': [[0,1,1,1,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,1,1,1,0]],
-  'J': [[0,0,0,1,1],[0,0,0,0,1],[0,0,0,0,1],[0,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[0,1,1,1,0]],
-  'L': [[1,0,0,0,0],[1,0,0,0,0],[1,0,0,0,0],[1,0,0,0,0],[1,0,0,0,0],[1,0,0,0,0],[1,1,1,1,1]],
-  'M': [[1,0,0,0,1],[1,1,0,1,1],[1,0,1,0,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1]],
-  'N': [[1,0,0,0,1],[1,1,0,0,1],[1,0,1,0,1],[1,0,0,1,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1]],
-  'O': [[0,1,1,1,0],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[0,1,1,1,0]],
-  'P': [[1,1,1,1,0],[1,0,0,0,1],[1,0,0,0,1],[1,1,1,1,0],[1,0,0,0,0],[1,0,0,0,0],[1,0,0,0,0]],
-  'R': [[1,1,1,1,0],[1,0,0,0,1],[1,0,0,0,1],[1,1,1,1,0],[1,0,1,0,0],[1,0,0,1,0],[1,0,0,0,1]],
-  'S': [[0,1,1,1,0],[1,0,0,0,1],[1,0,0,0,0],[0,1,1,1,0],[0,0,0,0,1],[1,0,0,0,1],[0,1,1,1,0]],
-  'T': [[1,1,1,1,1],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0]],
-  'U': [[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[0,1,1,1,0]],
-  'V': [[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[0,1,0,1,0],[0,0,1,0,0]],
-  'W': [[1,0,0,0,1],[1,0,0,0,1],[1,0,0,0,1],[1,0,1,0,1],[1,0,1,0,1],[1,1,0,1,1],[1,0,0,0,1]],
-  'Y': [[1,0,0,0,1],[1,0,0,0,1],[0,1,0,1,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0]],
-  '|': [[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0],[0,0,1,0,0]],
+const ALARM_GREETINGS: Record<AlarmTimeSlot, string[]> = {
+  early_morning: [
+    '闹铃响了。这个点不讲大道理，先放首轻一点的，把人慢慢叫回来。',
+    '收到，天还没完全亮。先别硬启动，给你放首不刺耳的。',
+  ],
+  morning: [
+    '早。闹铃已经尽力了，剩下靠这首歌把你从被窝里捞出来。',
+    '醒醒，今天先别急着赢，先把眼睛睁开。歌我给你开了。',
+    '早，今天的第一首歌来了。人可以慢热，但别直接断电。',
+  ],
+  day: [
+    '闹铃到了。现在适合把注意力捡起来，我给你换首能进入状态的。',
+    '时间到了。别让这一刻空过去，先放首能把节奏拉正的。',
+  ],
+  afternoon: [
+    '闹铃响了。下午这段容易掉线，给你放首松一点但不散的。',
+    '到点了。先听一首，把脑子从缓存里刷新出来。',
+  ],
+  evening: [
+    '闹铃到了。白天先放一边，我给你放首适合降速的。',
+    '时间到。现在别硬撑，先让这首歌把节奏放下来。',
+  ],
+  night: [
+    '闹铃响了。这个点就别上强度了，给你来首安静一点的。',
+    '到点了。夜里适合收束一下，我放首不吵的。',
+  ],
+  late_night: [
+    '闹铃到了。深夜模式，声音轻一点，人也别太拧巴。',
+    '这个点响铃确实狠。给你放首柔一点的，先稳住。',
+  ],
 };
 
-function DotChar({ char, dotSize = 4, gap = 1 }: { char: string; dotSize?: number; gap?: number }) {
-  const bitmap = DOT_MATRIX[char.toUpperCase()] ?? DOT_MATRIX[' '];
-  const cols = 5;
-  const rows = 7;
-  const w = cols * dotSize + (cols - 1) * gap;
-  const h = rows * dotSize + (rows - 1) * gap;
-  return (
-    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} style={{ display: 'block', flexShrink: 0 }}>
-      {bitmap.map((row, r) =>
-        row.map((lit, c) => (
-          <rect
-            key={`${r}-${c}`}
-            x={c * (dotSize + gap)}
-            y={r * (dotSize + gap)}
-            width={dotSize}
-            height={dotSize}
-            rx={dotSize * 0.15}
-            fill={lit ? '#ffffff' : 'rgba(255,255,255,0.06)'}
-          />
-        ))
-      )}
-    </svg>
-  );
+const ALARM_SEARCH_QUERIES: Record<AlarmTimeSlot, string[]> = {
+  early_morning: ['轻柔 唤醒 推荐', '清晨 轻音乐 推荐', 'ambient morning chill', '钢琴 清晨 放松'],
+  morning: ['早晨 清新 元气 推荐', 'morning fresh pop', '通勤 清爽 推荐', '华语 元气 新歌'],
+  day: ['工作 专注 推荐', '轻音乐 工作 推荐', 'indie pop focus', '白天 节奏 推荐'],
+  afternoon: ['午后 chill 推荐', '下午 放松 推荐', 'coffeehouse pop', '慵懒 放松 新歌'],
+  evening: ['傍晚 放松 推荐', '下班 温暖 推荐', 'evening chill pop', '晚餐 轻松 推荐'],
+  night: ['夜晚 安静 治愈 推荐', 'night chill 推荐', '独处 放松 推荐', '轻柔 华语 推荐'],
+  late_night: ['深夜 助眠 推荐', '轻柔 钢琴 推荐', 'late night ambient', '安静 治愈 推荐'],
+};
+
+function getAlarmTimeSlot(date: Date): AlarmTimeSlot {
+  const hour = date.getHours();
+  if (hour >= 5 && hour < 8) return 'early_morning';
+  if (hour >= 8 && hour < 11) return 'morning';
+  if (hour >= 11 && hour < 14) return 'day';
+  if (hour >= 14 && hour < 18) return 'afternoon';
+  if (hour >= 18 && hour < 22) return 'evening';
+  if (hour >= 22 || hour < 1) return 'night';
+  return 'late_night';
 }
 
-function DotText({ text, dotSize = 4, gap = 1, charGap = 3 }: {
-  text: string; dotSize?: number; gap?: number; charGap?: number;
-}) {
-  return (
-    <div style={{ display: 'flex', alignItems: 'flex-start', gap: `${charGap}px` }}>
-      {text.split('').map((ch, i) => (
-        <DotChar key={i} char={ch} dotSize={dotSize} gap={gap} />
-      ))}
-    </div>
-  );
+function pickRandom<T>(items: T[]): T {
+  return items[Math.floor(Math.random() * items.length)];
 }
 
-/* ─── Clock display ───────────────────────────────────── */
-function ClockDisplay({ now }: { now: Date }) {
-  const timeStr = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
-  const dayStr = getDayShort(now);
-  const dateStr = `${getMonthShort(now)} ${pad2(now.getDate())}`;
-
-  return (
-    <div className="flex flex-col items-center justify-center h-[130px] py-3 gap-3">
-      <DotText text={timeStr} dotSize={5} gap={1} charGap={4} />
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-        <DotText text={dayStr} dotSize={2.5} gap={0.8} charGap={2} />
-        <DotText text="|" dotSize={2.5} gap={0.8} charGap={2} />
-        <DotText text={dateStr} dotSize={2.5} gap={0.8} charGap={2} />
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-        <div className="w-2 h-2 rounded-full bg-white on-air-blink" />
-        <DotText text="ON AIR" dotSize={2} gap={0.7} charGap={1.5} />
-      </div>
-    </div>
-  );
+function shuffle<T>(items: T[]): T[] {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
 }
 
-/* ─── Chat bubble (WeChat-style: avatar on left for MD) ── */
-function ChatBubble({ message, onSongSelect, onAvatarClick }: {
-  message: ChatMessage; onSongSelect: (song: SearchSong) => void; onAvatarClick?: () => void;
-}) {
-  const isMD = message.sender === 'md';
-  return (
-    <div className={`flex gap-2 ${isMD ? 'flex-row items-start' : 'flex-row-reverse items-start'}`}>
-      {/* Avatar */}
-      {isMD ? (
-        <button
-          onClick={onAvatarClick}
-          className="flex-shrink-0 w-6 h-6 rounded-full bg-white/10 border border-white/20 hover:bg-white/20 transition-all flex items-center justify-center mt-0.5"
-          title="查看 MD 的音乐品味">
-          <span className="text-white font-pixel text-[5px]">MD</span>
-        </button>
-      ) : (
-        <div className="flex-shrink-0 w-6 h-6 rounded-full bg-white/15 border border-white/20 flex items-center justify-center mt-0.5">
-          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.2" className="text-white/50">
-            <circle cx="6" cy="4" r="2.5"/><path d="M1 11c0-2.5 2.2-4 5-4s5 1.5 5 4"/>
-          </svg>
-        </div>
-      )}
-
-      {/* Bubble content */}
-      <div className={`flex flex-col ${isMD ? 'items-start' : 'items-end'} min-w-0 max-w-[calc(100%-34px)]`}>
-        <div className={`px-2.5 py-1.5 rounded-xl font-dot text-[11px]
-          ${isMD
-            ? 'bg-white/10 border border-white/15 text-white rounded-bl-sm'
-            : 'bg-white/20 border border-white/25 text-white rounded-br-sm'
-          }`}>
-          {isMD ? sanitizeEmoji(message.text) : message.text}
-          {message.isStreaming && <span className="typing-cursor">▍</span>}
-        </div>
-        {/* Song choices */}
-        {message.songChoices && message.songChoices.length > 0 && (
-          <div className={`flex flex-col gap-1 mt-1 ${isMD ? 'items-start' : 'items-end'}`}>
-            {message.songChoices.map(song => (
-              <button key={song.id}
-                onClick={() => onSongSelect(song)}
-                className="text-left px-2.5 py-1 rounded-lg bg-white/5 border border-white/15 hover:bg-white/15 transition-all max-w-full">
-                <span className="font-dot text-white text-[10px] block truncate">{song.name}</span>
-                <span className="font-dot text-white/40 text-[8px] block truncate">
-                  {song.artists.map(a => a.name).join(' / ')}
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-        <span className="font-pixel text-[7px] text-white/30 mt-0.5 px-1">
-          {message.time}
-        </span>
-      </div>
-    </div>
-  );
+function pickAlarmGreeting(date: Date): string {
+  return pickRandom(ALARM_GREETINGS[getAlarmTimeSlot(date)]);
 }
 
-/* ─── Taste Profile Modal (MD's profile) ─────────────── */
-function TasteProfileModal({
-  show,
-  onClose,
-  profile,
-  isLoading,
-}: {
-  show: boolean;
-  onClose: () => void;
-  profile: MusicTasteProfile | null;
-  isLoading: boolean;
-}) {
-  if (!show) return null;
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
-      onClick={onClose}>
-      <div className="bg-neutral-950 border border-white/15 rounded-2xl p-5 w-[340px] max-h-[85vh] overflow-y-auto flex flex-col gap-4"
-        onClick={e => e.stopPropagation()}>
-
-        {/* Header */}
-        <div className="flex items-center justify-between">
-          <span className="font-pixel text-white text-[10px] tracking-wider">MD&apos;S TASTE</span>
-          <button onClick={onClose} className="text-white/30 hover:text-white/60 transition-all">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
-              <line x1="3" y1="3" x2="13" y2="13"/><line x1="13" y1="3" x2="3" y2="13"/>
-            </svg>
-          </button>
-        </div>
-
-        {isLoading ? (
-          <div className="flex flex-col items-center justify-center py-12 gap-3">
-            <div className="w-8 h-8 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-            <span className="font-dot text-white/50 text-xs">Analyzing taste...</span>
-          </div>
-        ) : profile ? (
-          <>
-            {/* Personality */}
-            <div className="bg-white/5 rounded-xl p-4 border border-white/10 text-center">
-              <span className="font-pixel text-white/40 text-[8px] tracking-wider block mb-2">MUSIC PERSONA</span>
-              <span className="font-dot text-white text-sm leading-relaxed">{profile.personality}</span>
-            </div>
-
-            {/* Tag Cloud */}
-            <div className="flex flex-wrap gap-2 justify-center">
-              {profile.tagCloud.map(tag => (
-                <span key={tag} className="px-3 py-1 rounded-full bg-white/10 border border-white/15 font-dot text-white/70 text-xs">
-                  #{tag}
-                </span>
-              ))}
-            </div>
-
-            {/* Genre Distribution */}
-            <div className="flex flex-col gap-2">
-              <span className="font-pixel text-white/40 text-[8px] tracking-wider">GENRE MAP</span>
-              {profile.genres.map(g => (
-                <div key={g.label} className="flex flex-col gap-1">
-                  <div className="flex justify-between font-dot text-xs">
-                    <span className="text-white/70">{g.label}</span>
-                    <span className="text-white/40">{g.percentage}%</span>
-                  </div>
-                  <div className="w-full h-[3px] bg-white/5 rounded-full overflow-hidden">
-                    <div className="h-full bg-white/60 rounded-full transition-all duration-500"
-                      style={{ width: `${g.percentage}%` }} />
-                  </div>
-                </div>
-              ))}
-            </div>
-
-            {/* Era Distribution */}
-            <div className="flex flex-col gap-2">
-              <span className="font-pixel text-white/40 text-[8px] tracking-wider">ERA SPECTRUM</span>
-              <div className="flex items-end gap-1 h-16">
-                {profile.eras.map(e => (
-                  <div key={e.era} className="flex-1 flex flex-col items-center gap-1">
-                    <div className="w-full bg-white/40 rounded-t"
-                      style={{ height: `${Math.max(4, e.percentage * 1.5)}px` }} />
-                    <span className="font-dot text-white/40 text-[7px]">{e.era.replace('年代', '').replace('前', '<')}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Mood Tags */}
-            {profile.moods.length > 0 && (
-              <div className="flex flex-col gap-2">
-                <span className="font-pixel text-white/40 text-[8px] tracking-wider">MOOD PALETTE</span>
-                <div className="flex flex-wrap gap-2">
-                  {profile.moods.map(m => (
-                    <span key={m.tag} className="px-3 py-1 rounded-full border border-white/20 font-dot text-xs"
-                      style={{ opacity: 0.4 + m.weight * 0.006 }}>
-                      {m.tag}
-                      <span className="text-white/30 ml-1">{m.weight}%</span>
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* Top Artists */}
-            <div className="flex flex-col gap-2">
-              <span className="font-pixel text-white/40 text-[8px] tracking-wider">TOP ARTISTS</span>
-              {profile.topArtists.slice(0, 5).map((a, i) => (
-                <div key={a.id} className="flex items-center gap-3 px-2 py-1.5 rounded-md bg-white/5">
-                  <span className="font-pixel text-white/20 text-[8px] w-3">{i + 1}</span>
-                  <span className="font-dot text-white text-xs flex-1">{a.name}</span>
-                  <span className="font-dot text-white/30 text-[10px]">{a.songCount}首</span>
-                </div>
-              ))}
-            </div>
-
-            {/* Stats */}
-            <div className="flex justify-between px-2 pt-1 border-t border-white/5">
-              <span className="font-dot text-white/30 text-[10px]">分析了 {profile.totalSongs} 首歌</span>
-              <span className="font-dot text-white/30 text-[10px]">{new Date(profile.analyzedAt).toLocaleDateString()}</span>
-            </div>
-          </>
-        ) : (
-          <div className="text-center py-8">
-            <span className="font-dot text-white/40 text-xs">No taste data yet</span>
-          </div>
-        )}
-      </div>
-    </div>
-  );
+function getAlarmSearchQueries(date: Date): string[] {
+  const slot = getAlarmTimeSlot(date);
+  return shuffle(ALARM_SEARCH_QUERIES[slot]).slice(0, 3);
 }
 
-/* ─── QR Login Modal (only when cookie expired) ──────── */
-function QRLoginModal({
-  show,
-  qrImg,
-  qrStatus,
-  onClose,
-  onRefresh,
-}: {
-  show: boolean;
-  qrImg: string;
-  qrStatus: 'idle' | 'loading' | 'waiting' | 'scanned' | 'expired' | 'success';
-  onClose: () => void;
-  onRefresh: () => void;
-}) {
-  if (!show) return null;
+function getAgentEventDate(payloadTime?: string): Date {
+  const date = payloadTime ? new Date(payloadTime) : new Date();
+  return Number.isNaN(date.getTime()) ? new Date() : date;
+}
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
-      onClick={onClose}>
-      <div className="bg-neutral-950 border border-white/15 rounded-2xl p-6 w-[300px] flex flex-col items-center gap-4"
-        onClick={e => e.stopPropagation()}>
+type ParsedAlarmCommand =
+  | { action: 'set'; time: string }
+  | { action: 'disable' }
+  | { action: 'needs_time' };
 
-        <span className="font-pixel text-white text-[10px] tracking-wider">SCAN TO LOGIN</span>
-        <div className="w-44 h-44 bg-white rounded-xl p-2 flex items-center justify-center">
-          {qrStatus === 'loading' ? (
-            <span className="font-dot text-black/40 text-xs">Loading...</span>
-          ) : qrImg ? (
-            <img src={qrImg} alt="QR Code" className="w-full h-full" />
-          ) : (
-            <span className="font-dot text-black/40 text-xs">No QR</span>
-          )}
-        </div>
-        <div className="flex flex-col items-center gap-1.5">
-          {qrStatus === 'waiting' && (
-            <span className="font-dot text-white/60 text-xs">打开网易云APP扫码</span>
-          )}
-          {qrStatus === 'scanned' && (
-            <span className="font-dot text-white text-xs animate-pulse">请在手机上确认登录</span>
-          )}
-          {qrStatus === 'expired' && (
-            <button onClick={onRefresh}
-              className="font-dot text-xs text-white/60 hover:text-white transition-all underline">
-              二维码已过期，点击刷新
-            </button>
-          )}
-          {qrStatus === 'success' && (
-            <span className="font-dot text-white text-xs">登录成功 ✓</span>
-          )}
-        </div>
-        <button onClick={onClose}
-          className="font-dot text-white/30 hover:text-white/60 text-xs transition-all">
-          关闭
-        </button>
-      </div>
-    </div>
-  );
+const DEFAULT_ALARM_DAYS = [0, 1, 2, 3, 4, 5, 6];
+const CHINESE_DIGITS: Record<string, number> = {
+  零: 0,
+  〇: 0,
+  一: 1,
+  二: 2,
+  两: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+};
+
+function parseChineseNumber(value: string): number | null {
+  const text = value.trim().replace(/\s+/g, '');
+  if (!text) return null;
+  if (/^\d+$/.test(text)) return Number(text);
+  if (text === '十') return 10;
+  if (text.includes('十')) {
+    const [tensText, onesText = ''] = text.split('十');
+    const tens = tensText ? CHINESE_DIGITS[tensText] : 1;
+    const ones = onesText ? CHINESE_DIGITS[onesText] : 0;
+    if (tens === undefined || ones === undefined) return null;
+    return tens * 10 + ones;
+  }
+  let result = 0;
+  for (const char of text) {
+    const digit = CHINESE_DIGITS[char];
+    if (digit === undefined) return null;
+    result = result * 10 + digit;
+  }
+  return result;
+}
+
+function normalizeAlarmHour(hour: number, period = ''): number | null {
+  if (hour < 0 || hour > 24) return null;
+  let normalized = hour === 24 ? 0 : hour;
+
+  if (/下午|傍晚|晚上|今晚|夜里/.test(period) && normalized < 12) {
+    normalized += 12;
+  }
+  if (/中午/.test(period) && normalized >= 1 && normalized <= 10) {
+    normalized += 12;
+  }
+  if (/凌晨/.test(period) && normalized === 12) {
+    normalized = 0;
+  }
+
+  return normalized >= 0 && normalized <= 23 ? normalized : null;
+}
+
+function parseAlarmMinute(value?: string): number | null {
+  const text = value?.replace(/\s+/g, '').replace(/分钟?$/, '') ?? '';
+  if (!text) return 0;
+  if (text === '半') return 30;
+  if (text === '一刻') return 15;
+  if (text === '三刻') return 45;
+
+  const minute = parseChineseNumber(text);
+  return minute !== null && minute >= 0 && minute <= 59 ? minute : null;
+}
+
+function formatAlarmTime(date: Date): string {
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+function parseRelativeAlarmTime(text: string, now: Date): string | null {
+  if (/半\s*(个)?小时后/.test(text)) {
+    const target = new Date(now.getTime() + 30 * 60 * 1000);
+    return formatAlarmTime(target);
+  }
+
+  const match = text.match(/([零〇一二两三四五六七八九十\d]+)\s*(分钟|分|小时|个小时)\s*后/);
+  if (!match) return null;
+
+  const amount = parseChineseNumber(match[1]);
+  if (!amount || amount <= 0) return null;
+  const unit = match[2];
+  const minutes = unit.includes('小时') ? amount * 60 : amount;
+  const target = new Date(now.getTime() + minutes * 60 * 1000);
+  return formatAlarmTime(target);
+}
+
+function parseAbsoluteAlarmTime(text: string): string | null {
+  const colonMatch = text.match(/(?:^|[^\d])([01]?\d|2[0-3])\s*[:：]\s*([0-5]\d)(?:[^\d]|$)/);
+  if (colonMatch) {
+    return `${pad2(Number(colonMatch[1]))}:${colonMatch[2]}`;
+  }
+
+  const timeMatch = text.match(/(明天早上|明早|今天晚上|今晚|凌晨|清晨|早上|上午|中午|下午|傍晚|晚上|夜里)?\s*([零〇一二两三四五六七八九十\d]{1,3})\s*[点时]\s*(半|一刻|三刻|[零〇一二两三四五六七八九十\d]{1,3}\s*(?:分钟?|分)?)?/);
+  if (!timeMatch) return null;
+
+  const rawHour = parseChineseNumber(timeMatch[2]);
+  if (rawHour === null) return null;
+  const hour = normalizeAlarmHour(rawHour, timeMatch[1] ?? '');
+  const minute = parseAlarmMinute(timeMatch[3]);
+  if (hour === null || minute === null) return null;
+
+  return `${pad2(hour)}:${pad2(minute)}`;
+}
+
+function parseAlarmCommand(text: string, now: Date = new Date()): ParsedAlarmCommand | null {
+  const normalized = text.trim();
+  const hasAlarmIntent = /闹铃|提醒|叫我|喊我|叫醒|alarm|remind/i.test(normalized);
+  if (!hasAlarmIntent) return null;
+
+  if (/取消|关闭|关掉|不用|停掉|disable|cancel/i.test(normalized)) {
+    return { action: 'disable' };
+  }
+
+  const time = parseRelativeAlarmTime(normalized, now) ?? parseAbsoluteAlarmTime(normalized);
+  if (!time) return { action: 'needs_time' };
+  return { action: 'set', time };
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
 /* ─── Main App ────────────────────────────────────────── */
 export default function App() {
-  const [now, setNow] = useState(new Date());
+  const nextMessageId = useMessageIds(INITIAL_CHAT.map((message) => message.id));
+  useGreeting();
 
   // Player state
   const audioRef = useRef<HTMLAudioElement>(new Audio());
   // Register main player audio with TTS for ducking
   registerMainAudio(audioRef.current);
-  preloadToken(); // Pre-fetch Baidu TTS token so first speak() is instant
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [currentSong, setCurrentSong] = useState<SearchSong | null>(null);
   const [lyrics, setLyrics] = useState<LyricLine[]>([]);
   const [currentLyricIdx, setCurrentLyricIdx] = useState(-1);
-  const [isLoading, setIsLoading] = useState(false);
+  const [, setIsLoading] = useState(false);
+  const appSpeechMetrics = useSpeechMetricsLoop();
   const [isListening, setIsListening] = useState(false); // 语音输入状态
+  const [voiceInputPhase, setVoiceInputPhase] = useState<VoiceInputPhase>('idle');
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
 
   // Playlist (queue with favorites) — persisted to localStorage
-  const [playlist, setPlaylist] = useState<PlaylistItem[]>(() => {
-    try {
-      const saved = localStorage.getItem('moodio_playlist');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch { /* ignore corrupt data */ }
-    return [];
-  });
-  const [playlistIndex, setPlaylistIndex] = useState<number>(() => {
-    try {
-      const saved = localStorage.getItem('moodio_playlist_index');
-      if (saved !== null) {
-        const idx = Math.max(-1, parseInt(saved, 10));
-        // Validate against playlist length — will be checked again after both states initialize
-        const playlistSaved = localStorage.getItem('moodio_playlist');
-        if (playlistSaved) {
-          const parsed = JSON.parse(playlistSaved);
-          if (Array.isArray(parsed) && idx >= parsed.length) return parsed.length - 1;
-        }
-        return idx;
-      }
-    } catch { /* ignore */ }
-    return -1;
-  });
+  const [playlist, setPlaylist, playlistIndex, setPlaylistIndex] = usePersistedPlaylist();
+  const playlistRef = useRef<PlaylistItem[]>(playlist);
 
-  // Persist playlist to localStorage on every change
   useEffect(() => {
-    if (playlist.length > 0) {
-      localStorage.setItem('moodio_playlist', JSON.stringify(playlist));
-    } else {
-      localStorage.removeItem('moodio_playlist');
+    preloadToken(); // Pre-fetch Baidu TTS token once so first speak() is instant
+  }, []);
+
+  useEffect(() => {
+    playlistRef.current = playlist;
+    const likedSongs = playlist.filter(item => item.liked).map(item => item.song);
+    recordTrackFeedbackBatch(likedSongs, 'liked');
+  }, [playlist]);
+
+  const resetPlayerToStoppedDisplay = useCallback(() => {
+    playbackRequestIdRef.current += 1;
+    const audio = audioRef.current;
+    audio.pause();
+    try {
+      audio.currentTime = 0;
+    } catch {
+      // Some remote streams reject seeking before metadata is ready.
     }
-    localStorage.setItem('moodio_playlist_index', String(playlistIndex));
-  }, [playlist, playlistIndex]);
-
-  // Playlist panel toggle
-  const [showPlaylistPanel, setShowPlaylistPanel] = useState(false);
-  const playlistPanelRef = useRef<HTMLDivElement>(null);
-
-  // Click outside to close playlist panel (exclude the playlist toggle button itself)
-  const playlistToggleRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (!showPlaylistPanel) return;
-    const handleClickOutside = (e: MouseEvent) => {
-      const target = e.target as Node;
-      const insidePanel = playlistPanelRef.current?.contains(target);
-      const insideToggle = playlistToggleRef.current?.contains(target);
-      if (!insidePanel && !insideToggle) {
-        setShowPlaylistPanel(false);
-      }
-    };
-    // Delay to avoid the opening click itself
-    const timer = setTimeout(() => {
-      document.addEventListener('mousedown', handleClickOutside);
-    }, 0);
-    return () => {
-      clearTimeout(timer);
-      document.removeEventListener('mousedown', handleClickOutside);
-    };
-  }, [showPlaylistPanel]);
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setCurrentLyricIdx(-1);
+  }, []);
 
   // Restore currentSong from playlist on page load
   useEffect(() => {
+    let cancelled = false;
+    resetPlayerToStoppedDisplay();
+
     if (!currentSong && playlist.length > 0 && playlistIndex >= 0 && playlistIndex < playlist.length) {
-      const song = playlist[playlistIndex].song;
-      setCurrentSong(song);
-      // Pre-load audio src so play button works (don't auto-play)
-      getSongUrl(song.id).then(url => {
-        if (url) {
-          const audio = audioRef.current;
-          audio.src = url;
-          audio.currentTime = 0;
-          getLyric(song.id).then(l => { if (l.length > 0) setLyrics(l); });
-        }
-      }).catch(() => {});
+      void (async () => {
+        const song = await enrichSongMetadata(playlist[playlistIndex].song);
+        if (cancelled) return;
+
+        setCurrentSong(song);
+        setPlaylist(prev => prev.map((item) =>
+          item.song.id === song.id ? { ...item, song } : item
+        ));
+        recordPlayback(song);
+        // Pre-load audio src so play button works (don't auto-play)
+        getSongUrl(song.id).then(url => {
+          if (url && !cancelled) {
+            const audio = audioRef.current;
+            audio.src = url;
+            audio.currentTime = 0;
+            setIsPlaying(false);
+            setCurrentTime(0);
+            setCurrentLyricIdx(-1);
+            getLyric(song.id).then(l => { if (!cancelled && l.length > 0) setLyrics(l); });
+          }
+        }).catch(() => {});
+      })();
     }
-  }, []); // only on mount
-
-  // Greeting: speak on first load (must wait for user interaction due to autoplay policy)
-  const hasGreeted = useRef(false);
-  useEffect(() => {
-    if (hasGreeted.current) return;
-
-    let cleanup = false;
-
-    const speakGreeting = async () => {
-      if (hasGreeted.current || cleanup) return;
-      try {
-        await ttsSpeak('来了您内，今儿咋样？');
-        hasGreeted.current = true;
-        // Success — remove listeners
-        document.removeEventListener('click', speakGreeting);
-        document.removeEventListener('keydown', speakGreeting);
-        document.removeEventListener('touchstart', speakGreeting);
-      } catch {
-        // Autoplay blocked or other error — keep listeners, retry on next interaction
-        console.log('[Greeting] TTS not ready yet, will retry on next interaction');
-      }
-    };
-
-    // Try after a short delay — works if user already interacted
-    const timer = setTimeout(speakGreeting, 1500);
-
-    // Fallback: wait for first user interaction
-    document.addEventListener('click', speakGreeting);
-    document.addEventListener('keydown', speakGreeting);
-    document.addEventListener('touchstart', speakGreeting);
 
     return () => {
-      cleanup = true;
-      clearTimeout(timer);
-      document.removeEventListener('click', speakGreeting);
-      document.removeEventListener('keydown', speakGreeting);
-      document.removeEventListener('touchstart', speakGreeting);
+      cancelled = true;
     };
-  }, []);
+  }, []); // only on mount
+
 
   // Chat state
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>(INITIAL_CHAT);
@@ -680,7 +698,23 @@ export default function App() {
   const [showQRLogin, setShowQRLogin] = useState(false);
   const [qrImg, setQrImg] = useState('');
   const [qrStatus, setQrStatus] = useState<'idle' | 'loading' | 'waiting' | 'scanned' | 'expired' | 'success'>('idle');
+  const [currentUserId, setCurrentUserId] = useState<number | null>(null);
+  const [authStatus, setAuthStatus] = useState<'checking' | 'logged-in' | 'logged-out' | 'expired'>('checking');
+  const [authNickname, setAuthNickname] = useState('');
   const qrPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [morningAlarm, setMorningAlarm] = useState<MoodioAlarm | null>(null);
+  const [voiceConversationActive, setVoiceConversationActive] = useState(false);
+  const handledAgentEventsRef = useRef<Set<string>>(new Set());
+  const agentEventHandlerRef = useRef<(event: MoodioAgentEvent) => void>(() => {});
+  const audioPrimedRef = useRef(false);
+  const mainAudioPrimingRef = useRef(false);
+  const playbackRequestIdRef = useRef(0);
+  const voiceInputStartRef = useRef<() => void>(() => {});
+  const voiceInputStopRef = useRef<() => void>(() => {});
+  const voiceConversationActiveRef = useRef(false);
+  const beginVoiceConversationRef = useRef<() => void>(() => {});
+  const pendingNetEaseSyncRef = useRef<Map<number, boolean>>(new Map());
+  const syncingNetEaseRef = useRef(false);
 
   // MD taste profile
   const [tasteProfile, setTasteProfile] = useState<MusicTasteProfile | null>(null);
@@ -688,17 +722,117 @@ export default function App() {
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const isRadioMode = true; // 电台模式始终开启
   const isRefilling = useRef(false); // 防止重复续播
-  const radioRefillRef = useRef<() => void>(() => {}); // 电台续播函数引用
+  const radioRefillRef = useRef<(options?: { playWhenAppended?: boolean }) => void>(() => {}); // 电台续播函数引用
+
+  const applyLoggedInUser = useCallback((userId: number, nickname = '') => {
+    resetPlayerToStoppedDisplay();
+    setCurrentUserId(userId);
+    setAuthStatus('logged-in');
+    setAuthNickname(nickname);
+    void getUserPlaylists(userId).catch(() => {});
+  }, [resetPlayerToStoppedDisplay]);
+
+  const syncPendingNetEaseFavorites = useCallback(async (uid: number) => {
+    if (syncingNetEaseRef.current) return;
+    syncingNetEaseRef.current = true;
+
+    try {
+      const pending = pendingNetEaseSyncRef.current;
+      for (const item of playlistRef.current) {
+        if (item.liked && !pending.has(item.song.id)) {
+          pending.set(item.song.id, true);
+        }
+      }
+
+      for (const [songId, liked] of [...pending.entries()]) {
+        try {
+          await syncMoodioPlaylistTrack(songId, uid, liked);
+          pending.delete(songId);
+        } catch (err) {
+          console.warn('[NetEase] Failed to sync queued MooDio playlist track:', err);
+        }
+      }
+    } finally {
+      syncingNetEaseRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!currentUserId) return;
+    void syncPendingNetEaseFavorites(currentUserId);
+  }, [currentUserId, syncPendingNetEaseFavorites]);
+
+  const resolveCurrentUserId = useCallback(async (): Promise<number | null> => {
+    if (currentUserId) return currentUserId;
+
+    try {
+      const accountData = await getUserAccount();
+      if (accountData.code === 200 && accountData.profile) {
+        applyLoggedInUser(accountData.profile.userId, accountData.profile.nickname || '');
+        return accountData.profile.userId;
+      }
+    } catch (err) {
+      console.warn('[NetEase] Failed to resolve logged-in account:', err);
+    }
+
+    try {
+      const status = await getAuthStatus();
+      console.log('[NetEase] Auth status:', status);
+      if (status.loggedIn && status.userId) {
+        applyLoggedInUser(status.userId, status.nickname || '');
+        return status.userId;
+      }
+    } catch (err) {
+      console.warn('[NetEase] Failed to read auth status:', err);
+    }
+
+    return null;
+  }, [applyLoggedInUser, currentUserId]);
 
   /* ── Playlist helpers ── */
-  const toggleLike = (index: number) => {
+  const toggleLike = useCallback((index: number) => {
+    const item = playlist[index];
+    if (!item) return;
+
+    const willLike = !item.liked;
+    if (willLike) {
+      recordTrackFeedback(item.song, 'liked');
+    } else {
+      removeTrackFeedback(item.song, 'liked');
+    }
+
     setPlaylist(prev => prev.map((item, i) =>
       i === index ? { ...item, liked: !item.liked } : item
     ));
-  };
 
-  const clearUnliked = () => {
+    pendingNetEaseSyncRef.current.set(item.song.id, willLike);
+
+    void (async () => {
+      const uid = await resolveCurrentUserId();
+      if (!uid) {
+        addMDMessage('已先在 MooDio 收藏；但现在没读到网易云登录态，点左上 MooDio 重新扫码后会补同步。');
+        return;
+      }
+
+      try {
+        await syncMoodioPlaylistTrack(item.song.id, uid, willLike);
+        pendingNetEaseSyncRef.current.delete(item.song.id);
+      } catch (err) {
+        console.warn('[NetEase] Failed to sync MooDio playlist:', err);
+        addMDMessage(willLike
+          ? '已在 MooDio 收藏，但同步到网易云「你的MooDio」歌单失败，可能需要重新登录。'
+          : '已在 MooDio 取消收藏，但同步移出网易云「你的MooDio」歌单失败，可能需要重新登录。');
+      }
+    })();
+  }, [playlist, resolveCurrentUserId]);
+
+  const clearUnliked = useCallback(() => {
     const kept = playlist.filter(item => item.liked);
+    const removed = playlist.filter(item => !item.liked);
+
+    recordTrackFeedbackBatch(removed.map(item => item.song), 'disliked');
+    recordTrackFeedbackBatch(kept.map(item => item.song), 'liked');
+
     const currentId = currentSong?.id;
     let newIdx = -1;
     if (currentId) {
@@ -711,11 +845,11 @@ export default function App() {
     } else {
       console.log(`Playlist cleaned, kept ${kept.length} liked songs`);
     }
-  };
+  }, [playlist, currentSong]);
 
 
   /** Handle song selection from chat — add to playlist and play */
-  const handleSongSelect = (song: SearchSong) => {
+  function handleSongSelect(song: SearchSong) {
     // Check if song is already in playlist
     const existingIdx = playlist.findIndex(item => item.song.id === song.id);
     if (existingIdx >= 0) {
@@ -734,49 +868,167 @@ export default function App() {
       setPlaylistIndex(insertIdx);
       playSong(song);
     }
-  };
+  }
 
-  const playFromPlaylist = (index: number) => {
+  function playFromPlaylist(index: number) {
     if (index < 0 || index >= playlist.length) return;
     setPlaylistIndex(index);
     playSong(playlist[index].song);
-  };
+  }
   function addMDMessage(text: string, songChoices?: SearchSong[]) {
     const t = new Date();
     setChatMessages(prev => [
       ...prev,
-      { id: Date.now(), sender: 'md' as const, text, time: `${pad2(t.getHours())}:${pad2(t.getMinutes())}`, songChoices }
+      { id: nextMessageId(), sender: 'md' as const, text, time: `${pad2(t.getHours())}:${pad2(t.getMinutes())}`, songChoices }
     ]);
   }
+
+  const refreshMoodioAlarms = useCallback(async () => {
+    const payload = await getMoodioAlarms();
+    setMorningAlarm(payload.alarms.find((alarm) => alarm.id === 'morning') ?? null);
+  }, []);
+
+  const handleConversationAlarmCommand = useCallback(async (text: string): Promise<boolean> => {
+    const command = parseAlarmCommand(text);
+    if (!command) return false;
+
+    if (command.action === 'needs_time') {
+      addMDMessage('可以，几点？比如“晚上 9 点叫我”或“半小时后提醒我”。');
+      return true;
+    }
+
+    try {
+      if (command.action === 'disable') {
+        if (!morningAlarm) {
+          addMDMessage('当前没读到已存在的 MooDio 闹铃。');
+          return true;
+        }
+        const alarmId = morningAlarm.id;
+        const payload = await setMoodioAlarmEnabled(alarmId, false);
+        const nextAlarm = payload.alarms.find((alarm) => alarm.id === alarmId) ?? null;
+        setMorningAlarm(nextAlarm);
+        addMDMessage('MooDio 闹铃已关。');
+        return true;
+      }
+
+      const nextBase: MoodioAlarm = morningAlarm ?? {
+        id: 'morning',
+        enabled: false,
+        time: command.time,
+        routine: 'alarm',
+        days: DEFAULT_ALARM_DAYS,
+      };
+      const payload = await saveMoodioAlarm({
+        ...nextBase,
+        enabled: true,
+        time: command.time,
+        routine: nextBase.routine || 'alarm',
+        days: nextBase.days?.length ? nextBase.days : DEFAULT_ALARM_DAYS,
+      });
+      const nextAlarm = payload.alarms.find((alarm) => alarm.id === nextBase.id) ?? null;
+      setMorningAlarm(nextAlarm);
+      addMDMessage(`好，MooDio 闹铃设到 ${command.time}。到点我会按当时的时间给你放歌。`);
+      return true;
+    } catch (err) {
+      console.warn('[Agent] Failed to update alarm from conversation:', err);
+      addMDMessage('闹铃没设成，agent 可能没连上。');
+      return true;
+    }
+  }, [morningAlarm]);
+
+  async function primeMainAudioPlayback(): Promise<void> {
+    const audio = audioRef.current;
+    if (!audio.paused && audio.src) return;
+
+    const previousSrc = audio.currentSrc || audio.src;
+    const previousTime = audio.currentTime;
+    const previousMuted = audio.muted;
+    const previousVolume = audio.volume;
+
+    mainAudioPrimingRef.current = true;
+    audio.muted = true;
+    audio.volume = 0;
+    audio.src = SILENT_AUDIO_DATA_URL;
+    audio.currentTime = 0;
+
+    try {
+      await audio.play();
+      audio.pause();
+      audio.currentTime = 0;
+    } finally {
+      audio.muted = previousMuted;
+      audio.volume = previousVolume;
+      if (previousSrc) {
+        audio.src = previousSrc;
+        audio.load();
+        try {
+          audio.currentTime = Number.isFinite(previousTime) ? previousTime : 0;
+        } catch {
+          // Some streams do not allow seeking until metadata is loaded.
+        }
+      } else {
+        audio.removeAttribute('src');
+        audio.load();
+      }
+      mainAudioPrimingRef.current = false;
+      setIsPlaying(false);
+    }
+  }
+
+  async function primeMoodioAudio(): Promise<void> {
+    if (audioPrimedRef.current) return;
+
+    await Promise.all([
+      primeMainAudioPlayback(),
+      primeSpeechPlayback(),
+    ]);
+    audioPrimedRef.current = true;
+    console.log('[Audio] Playback primed for alarm routines');
+  }
+
+  useEffect(() => {
+    const primeFromInteraction = () => {
+      void primeMoodioAudio().catch((err) => {
+        console.warn('[Audio] Failed to prime playback:', err);
+      });
+    };
+
+    document.addEventListener('pointerdown', primeFromInteraction, { capture: true, once: true });
+    document.addEventListener('keydown', primeFromInteraction, { capture: true, once: true });
+    document.addEventListener('touchstart', primeFromInteraction, { capture: true, once: true });
+
+    return () => {
+      document.removeEventListener('pointerdown', primeFromInteraction, { capture: true });
+      document.removeEventListener('keydown', primeFromInteraction, { capture: true });
+      document.removeEventListener('touchstart', primeFromInteraction, { capture: true });
+    };
+  }, []);
 
   /* ── Auto-login on mount ── */
   useEffect(() => {
     const controller = new AbortController();
-    const cookie = loadCookie();
-    if (!cookie) {
-      // No cookie — trigger QR login
-      triggerQRLogin();
-      return;
-    }
     getUserAccount(controller.signal)
       .then(data => {
         if (data.code === 200 && data.profile) {
-          getUserPlaylists(data.profile.userId).then(() => {}).catch(() => {});
+          applyLoggedInUser(data.profile.userId, data.profile.nickname || '');
           // Auto-analyze taste on login
           handleAnalyzeTaste(data.profile.userId);
         } else {
-          clearCookie();
+          setCurrentUserId(null);
+          setAuthNickname('');
+          setAuthStatus('logged-out');
           triggerQRLogin();
         }
       })
       .catch(err => {
         if (err instanceof DOMException && err.name === 'AbortError') return; // StrictMode unmount — ignore
-        clearCookie();
+        setCurrentUserId(null);
+        setAuthNickname('');
+        setAuthStatus('logged-out');
         triggerQRLogin();
       });
     return () => controller.abort(); // Cleanup: cancel in-flight requests on unmount
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [applyLoggedInUser]);
 
   /* ── Start QR login flow ── */
   const triggerQRLogin = useCallback(async () => {
@@ -801,11 +1053,33 @@ export default function App() {
           } else if (result.code === 803) {
             setQrStatus('success');
             if (qrPollRef.current) clearInterval(qrPollRef.current);
-            if (result.cookie) saveCookie(result.cookie);
-            const accountData = await getUserAccount();
-            if (accountData.code === 200 && accountData.profile) {
-              setTimeout(() => setShowQRLogin(false), 1200);
-              handleAnalyzeTaste(accountData.profile.userId);
+            window.setTimeout(() => setShowQRLogin(false), 800);
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              if (attempt > 0) await delay(700);
+              try {
+                const accountData = await getUserAccount();
+                if (accountData.code === 200 && accountData.profile) {
+                  applyLoggedInUser(accountData.profile.userId, accountData.profile.nickname || '');
+                  handleAnalyzeTaste(accountData.profile.userId);
+                  break;
+                }
+              } catch (err) {
+                if (attempt === 2) {
+                  console.warn('[NetEase] Login succeeded but account refresh failed:', err);
+                }
+              }
+              try {
+                const status = await getAuthStatus();
+                console.log('[NetEase] Auth status after QR login:', status);
+                if (status.loggedIn && status.userId) {
+                  applyLoggedInUser(status.userId, status.nickname || '');
+                  break;
+                }
+              } catch (err) {
+                if (attempt === 2) {
+                  console.warn('[NetEase] Login succeeded but auth status failed:', err);
+                }
+              }
             }
           }
         } catch { /* ignore poll errors */ }
@@ -813,7 +1087,7 @@ export default function App() {
     } catch {
       setQrStatus('expired');
     }
-  }, []);
+  }, [applyLoggedInUser]);
 
   /* ── Cleanup polling on unmount ── */
   useEffect(() => {
@@ -821,6 +1095,22 @@ export default function App() {
       if (qrPollRef.current) clearInterval(qrPollRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    const subscription = subscribeToMoodioAgent(
+      (event) => agentEventHandlerRef.current(event),
+      (connected) => {
+        if (connected) {
+          void refreshMoodioAlarms().catch((err) => {
+            console.warn('[Agent] Failed to load alarms:', err);
+          });
+        }
+        console.log(`[Agent] ${connected ? 'connected' : 'disconnected'}`);
+      },
+    );
+
+    return () => subscription.close();
+  }, [refreshMoodioAlarms]);
 
   /* ── Analyze taste ── */
   const handleAnalyzeTaste = useCallback(async (uid: number) => {
@@ -837,30 +1127,64 @@ export default function App() {
     }
   }, []);
 
-  /* ── Clock ── */
   useEffect(() => {
-    const t = setInterval(() => setNow(new Date()), 1000);
-    return () => clearInterval(t);
-  }, []);
+    if (!isListening || !recognitionRef.current) return;
+
+    const intervalId = window.setInterval(() => {
+      if (!ttsIsSpeaking() || !recognitionRef.current) return;
+      recognitionRef.current.stop();
+      setIsListening(false);
+    }, 150);
+
+    return () => window.clearInterval(intervalId);
+  }, [isListening]);
+
+  useEffect(() => {
+    voiceConversationActiveRef.current = voiceConversationActive;
+  }, [voiceConversationActive]);
 
   /* ── Load & play song ── */
-  const playSong = useCallback(async (song: SearchSong) => {
-    // Stop TTS when playing a new song
-    ttsStop();
+  const playSong = useCallback(async (song: SearchSong, options: PlaybackOptions = {}) => {
+    const requestId = playbackRequestIdRef.current + 1;
+    playbackRequestIdRef.current = requestId;
+    const isCurrentPlaybackRequest = () => playbackRequestIdRef.current === requestId;
+    const {
+      stopSpeech = true,
+      waitForSpeech = false,
+      duckDuringSpeech = false,
+    } = options;
+
+    if (stopSpeech) {
+      ttsStop();
+    }
+    if (waitForSpeech) {
+      await waitForTTSFinish(30000);
+    }
+    if (!isCurrentPlaybackRequest()) return;
+
     setIsLoading(true);
-    setCurrentSong(song);
+    const playableSong = await enrichSongMetadata(song);
+    if (!isCurrentPlaybackRequest()) return;
+    setCurrentSong(playableSong);
+    setPlaylist(prev => prev.map((item) =>
+      item.song.id === playableSong.id ? { ...item, song: playableSong } : item
+    ));
     setLyrics([]);
     setCurrentLyricIdx(-1);
 
     try {
       const [url, lyricLines] = await Promise.all([
-        getSongUrl(song.id),
-        getLyric(song.id),
+        getSongUrl(playableSong.id),
+        getLyric(playableSong.id).catch((err) => {
+          console.warn('[Lyrics] Failed to load lyrics:', playableSong.name, err);
+          return [] as LyricLine[];
+        }),
       ]);
+      if (!isCurrentPlaybackRequest()) return;
 
       if (!url) {
-        console.warn('Song unavailable:', song.name);
-        addMDMessage(`"${song.name}" 暂时无法播放，可能需要 VIP 或已下架`);
+        console.warn('Song unavailable:', playableSong.name);
+        addMDMessage(`"${playableSong.name}" 暂时无法播放，可能需要 VIP 或已下架`);
         setIsLoading(false);
         return;
       }
@@ -869,26 +1193,49 @@ export default function App() {
       audio.src = url;
       audio.currentTime = 0;
       setLyrics(lyricLines);
+      if (duckDuringSpeech && ttsIsSpeaking()) {
+        duckMainAudioForSpeech();
+      }
       await audio.play();
+      if (!isCurrentPlaybackRequest()) return;
+      recordPlayback(playableSong);
     } catch (err) {
+      if (!isCurrentPlaybackRequest()) return;
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        console.warn('[Audio] Playback request was interrupted:', playableSong.name, err);
+        return;
+      }
       console.error('playSong error:', err);
       // Common causes: expired URL (20min TTL), autoplay blocked, or network error
       // Try refreshing the URL once before giving up
       try {
-        const freshUrl = await getSongUrl(song.id);
+        const freshUrl = await getSongUrl(playableSong.id);
+        if (!isCurrentPlaybackRequest()) return;
         if (freshUrl) {
           const audio = audioRef.current;
           audio.src = freshUrl;
           audio.currentTime = 0;
+          if (duckDuringSpeech && ttsIsSpeaking()) {
+            duckMainAudioForSpeech();
+          }
           await audio.play();
+          if (!isCurrentPlaybackRequest()) return;
+          recordPlayback(playableSong);
           return;
         }
-      } catch {
+      } catch (retryErr) {
+        if (!isCurrentPlaybackRequest()) return;
+        if (retryErr instanceof DOMException && retryErr.name === 'AbortError') {
+          console.warn('[Audio] Retry playback request was interrupted:', playableSong.name, retryErr);
+          return;
+        }
         // Refresh also failed
       }
-      addMDMessage(`"${song.name}" 播放出错，换一首试试？`);
+      addMDMessage(`"${playableSong.name}" 播放出错，换一首试试？`);
     } finally {
-      setIsLoading(false);
+      if (isCurrentPlaybackRequest()) {
+        setIsLoading(false);
+      }
     }
   }, []);
 
@@ -901,8 +1248,18 @@ export default function App() {
       setCurrentLyricIdx(findCurrentLyricIndex(lyrics, audio.currentTime));
     };
     const onDurationChange = () => setDuration(audio.duration || 0);
-    const onPlay = () => setIsPlaying(true);
-    const onPause = () => setIsPlaying(false);
+    const onPlay = () => {
+      if (mainAudioPrimingRef.current || audio.currentSrc === SILENT_AUDIO_DATA_URL || audio.src === SILENT_AUDIO_DATA_URL) {
+        return;
+      }
+      setIsPlaying(true);
+    };
+    const onPause = () => {
+      if (mainAudioPrimingRef.current || audio.currentSrc === SILENT_AUDIO_DATA_URL || audio.src === SILENT_AUDIO_DATA_URL) {
+        return;
+      }
+      setIsPlaying(false);
+    };
     const onEnded = () => {
       // Auto-play next in playlist
       if (playlistIndex >= 0 && playlistIndex < playlist.length - 1) {
@@ -919,13 +1276,13 @@ export default function App() {
           playSong(nextSong);
         }
 
-        // Smart Radio: if approaching end, refill in background
+        // Smart Radio: if approaching end, append more songs in the background.
         if (isRadioMode && nextIdx >= playlist.length - 2 && !isRefilling.current) {
-          radioRefillRef.current();
+          radioRefillRef.current({ playWhenAppended: false });
         }
       } else if (isRadioMode && !isRefilling.current) {
-        // End of playlist + radio mode on → auto-refill
-        radioRefillRef.current();
+        // End of playlist + radio mode on → refill and play the appended song.
+        radioRefillRef.current({ playWhenAppended: true });
       } else {
         // End of playlist — stop and wait
         setIsPlaying(false);
@@ -954,55 +1311,81 @@ export default function App() {
   }, [chatMessages]);
 
   /* ── Play / Pause toggle ── */
-  const togglePlay = () => {
+  const togglePlay = useCallback(() => {
     const audio = audioRef.current;
     if (!audio.src) return;
-    isPlaying ? audio.pause() : audio.play();
-  };
+    audio.paused ? audio.play() : audio.pause();
+  }, []);
 
   /* ── Seek ── */
-  const handleSeek = (e: React.MouseEvent<HTMLDivElement>) => {
+  const handleSeek = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     const audio = audioRef.current;
     if (!audio.src || !duration) return;
     const rect = e.currentTarget.getBoundingClientRect();
     audio.currentTime = ((e.clientX - rect.left) / rect.width) * duration;
-  };
+  }, [duration]);
 
   /* ── Previous / Next (based on playlist) ── */
-  const playPrev = () => {
+  const playPrev = useCallback(() => {
     if (playlist.length === 0 || playlistIndex < 0) return;
     const prevIdx = playlistIndex <= 0 ? playlist.length - 1 : playlistIndex - 1;
     setPlaylistIndex(prevIdx);
     playSong(playlist[prevIdx].song);
-  };
+  }, [playlist, playlistIndex, playSong]);
 
-  const playNext = () => {
+  const playNext = useCallback(() => {
     if (playlist.length === 0 || playlistIndex < 0) return;
     // Wrap to first song when at the end
     const nextIdx = playlistIndex >= playlist.length - 1 ? 0 : playlistIndex + 1;
     setPlaylistIndex(nextIdx);
     playSong(playlist[nextIdx].song);
-  };
+  }, [playlist, playlistIndex, playSong]);
+
+  const handleLoginSwitch = useCallback(() => {
+    triggerQRLogin();
+  }, [triggerQRLogin]);
+
+  const handleLogout = useCallback(() => {
+    setCurrentUserId(null);
+    setAuthNickname('');
+    setAuthStatus('logged-out');
+    clearCookie();
+  }, []);
+
+  const handleRelogin = useCallback(() => {
+    setCurrentUserId(null);
+    setAuthNickname('');
+    setAuthStatus('checking');
+    triggerQRLogin();
+  }, [triggerQRLogin]);
 
   /* ── Chat: intelligent message handling ── */
   function handleSendMessage() {
     const trimmed = chatInput.trim();
     if (!trimmed) return;
+    if (isListening || recognitionRef.current) {
+      voiceConversationActiveRef.current = false;
+      setVoiceConversationActive(false);
+      voiceInputStopRef.current();
+    }
     const t = new Date();
     setChatMessages(prev => [
       ...prev,
-      { id: Date.now(), sender: 'user' as const, text: trimmed, time: `${pad2(t.getHours())}:${pad2(t.getMinutes())}` }
+      { id: nextMessageId(), sender: 'user' as const, text: trimmed, time: `${pad2(t.getHours())}:${pad2(t.getMinutes())}` }
     ]);
-    setChatInput('');
 
     // All input goes to LLM — MD decides intent and outputs [SEARCH:] if needed
     handleLLMChat(trimmed);
+    setChatInput('');
   }
 
   /** Handle LLM-based chat with streaming */
   async function handleLLMChat(userText: string) {
+    const handledAlarm = await handleConversationAlarmCommand(userText);
+    if (handledAlarm) return;
+
     // Create a placeholder MD message for streaming
-    const streamMsgId = Date.now();
+    const streamMsgId = nextMessageId();
     const t = new Date();
     setChatMessages(prev => [
       ...prev,
@@ -1021,6 +1404,28 @@ export default function App() {
       : null;
 
     let accumulatedText = '';
+    let speechStream: SpeechStreamController | null = null;
+    let spokenPrefix = '';
+
+    const stripStreamingCommands = (text: string) => text
+      .replace(/\[SEARCH:[^\]]*(?:\]|$)/gi, '')
+      .replace(/\[CLEAR(?:\]|$)/gi, '')
+      .replace(/\[SKIP(?:\]|$)/gi, '')
+      .trim();
+
+    const pickEarlySpeechChunk = (text: string): string | null => {
+      const normalized = text.replace(/\s+/g, ' ').trim();
+      if (!normalized) return null;
+
+      const sentence = normalized.match(/^(.{8,}?[。！？!?；;])/);
+      if (sentence?.[1]) return sentence[1].trim();
+
+      if (normalized.length >= 36) {
+        return normalized.slice(0, 36).replace(/[，,、：:\s]+$/g, '').trim();
+      }
+
+      return null;
+    };
 
     const playlistInfo = playlist.length > 0 ? {
       total: playlist.length,
@@ -1046,34 +1451,56 @@ export default function App() {
           setChatMessages(prev => prev.map(m =>
             m.id === streamMsgId ? { ...m, text: displayText } : m
           ));
+
+          if (!spokenPrefix) {
+            const earlyChunk = pickEarlySpeechChunk(stripStreamingCommands(accumulatedText));
+            if (earlyChunk) {
+              speechStream = startSpeechStream();
+              speechStream.enqueue(earlyChunk);
+              spokenPrefix = earlyChunk;
+            }
+          }
         },
         onDone: (fullText) => {
           // Extract [SEARCH:], [CLEAR], [SKIP] commands
           const { cleanText, searches, hasClear, hasSkip } = extractSearchCommands(fullText);
+          const localCommand = inferLocalMusicCommand(userText);
+          const effectiveSearches = searches.length > 0 ? searches : (localCommand?.searches ?? []);
+          const effectiveHasClear = hasClear || !!localCommand?.hasClear;
+          const effectiveHasSkip = hasSkip || !!localCommand?.hasSkip;
+
+          if (localCommand?.markCurrentDisliked && currentSong) {
+            recordTrackFeedback(currentSong, 'disliked');
+          }
 
           // If cleanText is empty (only commands with no chat text), remove the placeholder
           if (!cleanText) {
             setChatMessages(prev => prev.filter(m => m.id !== streamMsgId));
+            speechStream?.cancel();
           } else {
             // Finalize the message
             setChatMessages(prev => prev.map(m =>
               m.id === streamMsgId ? { ...m, text: cleanText, isStreaming: false } : m
             ));
-            // TTS: speak MD's reply
-            ttsSpeak(cleanText);
+            // TTS: speak the first complete sentence while the rest is still streaming.
+            if (!speechStream) {
+              speechStream = startSpeechStream();
+            }
+            const finalText = cleanText.trim();
+            const remainingText = spokenPrefix && finalText.startsWith(spokenPrefix)
+              ? finalText.slice(spokenPrefix.length).trim()
+              : (spokenPrefix ? '' : finalText);
+            if (remainingText) {
+              speechStream.enqueue(remainingText);
+            }
+            speechStream.finish();
 
             // Only auto-play if there are no [SEARCH:] commands
             // (handleSearchFromLLM will handle playing when searches are present)
-            if (searches.length === 0) {
+            if (effectiveSearches.length === 0) {
               // After TTS finishes, if nothing is playing and playlist has songs, auto-play
               const checkAndAutoPlay = async () => {
-                // Give TTS time to start up (token fetch + audio buffer)
-                await new Promise(r => setTimeout(r, 1000));
-                // Wait for TTS to finish (poll every 300ms, max 15s)
-                for (let i = 0; i < 50; i++) {
-                  await new Promise(r => setTimeout(r, 300));
-                  if (!ttsIsSpeaking()) break;
-                }
+                await waitForTTSFinish(30000);
                 // If still not playing and we have a playlist, start it
                 const audio = audioRef.current;
                 if (audio.paused && playlist.length > 0) {
@@ -1081,7 +1508,10 @@ export default function App() {
                   if (idx < playlist.length) {
                     console.log('[AutoPlay] TTS done, nothing playing — auto-starting playlist');
                     setPlaylistIndex(idx);
-                    playSong(playlist[idx].song);
+                    playSong(playlist[idx].song, {
+                      stopSpeech: false,
+                      waitForSpeech: true,
+                    });
                   }
                 }
               };
@@ -1090,14 +1520,19 @@ export default function App() {
           }
 
           // Execute playlist commands
-          if (hasClear) clearUnliked();
-          if (searches.length > 0) {
-            // Wait for TTS to finish before playing searched songs
-            (async () => {
-              await waitForTTSFinish(30000);
-              handleSearchFromLLM(searches);
-            })();
-          } else if (hasSkip) {
+          if (effectiveHasClear) clearUnliked();
+          if (effectiveSearches.length > 0) {
+            // Start searching/loading immediately. If speech is still playing,
+            // the music starts ducked and TTS restores volume when done.
+            void handleSearchFromLLM(effectiveSearches, {
+              waitForSpeech: false,
+              duckDuringSpeech: true,
+            }).then((startedPlayback) => {
+              if (!startedPlayback && effectiveHasSkip) {
+                playNext();
+              }
+            });
+          } else if (effectiveHasSkip) {
             // Wait for TTS to finish before skipping
             (async () => {
               await waitForTTSFinish(30000);
@@ -1106,6 +1541,7 @@ export default function App() {
           }
         },
         onError: (err) => {
+          speechStream?.cancel();
           console.error('LLM error:', err);
           setChatMessages(prev => prev.map(m =>
             m.id === streamMsgId
@@ -1115,13 +1551,14 @@ export default function App() {
         },
       },
       playlistInfo,
+      getUserLocalTimeContext(),
     );
   }
 
   /** DJ Transition: 播报串词后播放下一首 */
   async function playTransitionThenNext(
-    prevSong: { name: string; artists: { name: string }[] },
-    nextSong: { name: string; artists: { name: string }[] },
+    prevSong: SearchSong,
+    nextSong: SearchSong,
     nextIdx: number,
   ) {
     const prevInfo = {
@@ -1138,7 +1575,7 @@ export default function App() {
       const transitionText = await generateTransition(prevInfo, nextInfo, tasteProfile);
 
       // 在聊天区显示串词
-      const msgId = Date.now();
+      const msgId = nextMessageId();
       const now = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
       setChatMessages(prev => [...prev, {
         id: msgId,
@@ -1148,20 +1585,21 @@ export default function App() {
         isStreaming: false,
       }]);
 
-      // TTS 播报串词
-      ttsSpeak(transitionText);
-
-      // 等串词播完再切歌（最多等 30 秒）
-      await waitForTTSFinish(30000);
-
-      // 播放下一首
+      // TTS 播报串词，同时预取并低音量启动下一首。
+      void ttsSpeak(transitionText).catch(err => {
+        console.warn('[DJ Transition] TTS failed:', err);
+      });
       setPlaylistIndex(nextIdx);
-      playSong(nextSong as any);
+      void playSong(nextSong, {
+        stopSpeech: false,
+        waitForSpeech: false,
+        duckDuringSpeech: true,
+      });
     } catch (err) {
       console.error('[DJ Transition] Error, playing next directly:', err);
       // 出错直接切歌
       setPlaylistIndex(nextIdx);
-      playSong(nextSong as any);
+      playSong(nextSong);
     }
   }
 
@@ -1176,15 +1614,15 @@ export default function App() {
           setTimeout(check, 200);
         }
       };
-      // 给 TTS 足够的启动时间（token获取 + 音频缓冲）
-      setTimeout(check, 1000);
+      check();
     });
   }
 
   /** Smart Radio: auto-refill playlist when running low */
-  async function handleRadioRefill() {
+  async function handleRadioRefill(options: { playWhenAppended?: boolean } = {}) {
     if (isRefilling.current) return;
     isRefilling.current = true;
+    const { playWhenAppended = false } = options;
 
     try {
       const playedIds = new Set(playlist.map(p => p.song.id));
@@ -1192,29 +1630,37 @@ export default function App() {
       const recentSongIds = playlist.slice(-10).map(p => p.song.id);
       const result = await refillQueue(3, playedIds, tasteProfile, recentSongIds);
 
-      if (result.songs.length > 0) {
-        const newItems = result.songs.map(s => ({ song: s, liked: false }));
-        // Append to playlist
+      const uniqueSongs = filterUniqueSongs(result.songs, playlist);
+
+      if (uniqueSongs.length > 0) {
+        const newItems = uniqueSongs.map(s => ({ song: s, liked: false }));
+        // Append to playlist. Do not interrupt the next queued song when this is
+        // only a background refill near the end of the queue.
         setPlaylist(prev => [...prev, ...newItems]);
-        // Auto-play first new song with transition
-        const firstNewIdx = playlist.length;
-        const prevSong = playlistIndex >= 0 ? playlist[playlistIndex].song : null;
-        if (prevSong) {
-          playTransitionThenNext(prevSong, result.songs[0], firstNewIdx);
-        } else {
-          setPlaylistIndex(firstNewIdx);
-          playSongWithFallback([...playlist, ...newItems], firstNewIdx);
+        if (playWhenAppended) {
+          const firstNewIdx = playlist.length;
+          const prevSong = playlistIndex >= 0 ? playlist[playlistIndex].song : null;
+          if (prevSong) {
+            playTransitionThenNext(prevSong, uniqueSongs[0], firstNewIdx);
+          } else {
+            setPlaylistIndex(firstNewIdx);
+            playSongWithFallback([...playlist, ...newItems], firstNewIdx);
+          }
         }
-        console.log('[Radio] Refilled with', result.songs.length, 'songs, keyword:', result.keyword);
+        console.log('[Radio] Refilled with', uniqueSongs.length, 'songs, keyword:', result.keyword);
       } else {
-        // Nothing found — stop
-        setIsPlaying(false);
-        setCurrentTime(0);
+        if (playWhenAppended) {
+          // Nothing found at the real end of the queue — stop.
+          setIsPlaying(false);
+          setCurrentTime(0);
+        }
       }
     } catch (err) {
       console.error('[Radio] Refill failed:', err);
-      setIsPlaying(false);
-      setCurrentTime(0);
+      if (playWhenAppended) {
+        setIsPlaying(false);
+        setCurrentTime(0);
+      }
     } finally {
       isRefilling.current = false;
     }
@@ -1224,67 +1670,49 @@ export default function App() {
   radioRefillRef.current = handleRadioRefill;
 
   /** Handle search triggered by LLM's [SEARCH:xxx] commands */
-  async function handleSearchFromLLM(queries: string[]) {
-    if (queries.length === 0) return;
+  async function handleSearchFromLLM(queries: string[], playbackOptions: SearchPlaybackOptions = {}): Promise<boolean> {
+    if (queries.length === 0) return false;
 
     const allFound: SearchSong[] = [];
+    const searchPlans = expandSearchPlans(queries);
+    const { randomizeResults = false, ...playbackOnlyOptions } = playbackOptions;
 
-    for (const query of queries) {
+    for (const plan of searchPlans) {
       try {
-        const songs = await searchSongs(query, 10);
-        const parts = query.trim().split(/\s+/);
-        const isArtistOnly = parts.length === 1; // e.g. [SEARCH:颜人中]
-
-        if (songs.length > 0) {
-          if (isArtistOnly) {
-            // Search keyword is just an artist name — find results where artist matches
-            const artistKeyword = parts[0].toLowerCase();
-            const matched = songs.find(s =>
-              s.artists.some(a => a.name.toLowerCase().includes(artistKeyword) || artistKeyword.includes(a.name.toLowerCase()))
-            );
-            allFound.push(matched || songs[0]);
-          } else {
-            // "歌手名 歌名" format — also verify artist match for top results
-            const artistKeyword = parts[0].toLowerCase();
-            const songKeyword = parts.slice(1).join(' ').toLowerCase();
-            // Find best match: artist name matches AND song name is closest
-            const ranked = [...songs].sort((a, b) => {
-              const aArtistMatch = a.artists.some(ar => ar.name.toLowerCase().includes(artistKeyword)) ? 1 : 0;
-              const bArtistMatch = b.artists.some(ar => ar.name.toLowerCase().includes(artistKeyword)) ? 1 : 0;
-              if (aArtistMatch !== bArtistMatch) return bArtistMatch - aArtistMatch;
-              const aNameMatch = a.name.toLowerCase().includes(songKeyword) ? 1 : 0;
-              const bNameMatch = b.name.toLowerCase().includes(songKeyword) ? 1 : 0;
-              return bNameMatch - aNameMatch;
-            });
-            allFound.push(ranked[0]);
-          }
-        } else {
+        const songs = (await searchSongs(plan.query, 15)).filter(song => !isCompilationLikeSong(song));
+        const picked = randomizeResults
+          ? pickRandomSongForSearchPlan(songs, plan)
+          : pickSongForSearchPlan(songs, plan);
+        if (picked) {
+          allFound.push(picked);
+        } else if (plan.mode === 'song') {
           // If "歌手名 歌名" search found nothing, try just the song name
+          const parts = plan.query.trim().split(/\s+/);
           if (parts.length >= 2) {
             const songNameOnly = parts.slice(1).join(' ');
-            const retrySongs = await searchSongs(songNameOnly, 5);
-            if (retrySongs.length > 0) {
-              // Still try to match the original artist
-              const artistKeyword = parts[0].toLowerCase();
-              const matched = retrySongs.find(s =>
-                s.artists.some(a => a.name.toLowerCase().includes(artistKeyword))
-              );
-              allFound.push(matched || retrySongs[0]);
-            }
+            const retrySongs = (await searchSongs(songNameOnly, 5)).filter(song => !isCompilationLikeSong(song));
+            const retryPicked = pickSongForSearchPlan(retrySongs, plan);
+            if (retryPicked) allFound.push(retryPicked);
           }
         }
       } catch (err) {
-        console.error('Search failed for query:', query, err);
+        console.error('Search failed for query:', plan.query, err);
       }
     }
 
     if (allFound.length === 0) {
-      console.warn('No songs found for queries:', queries);
-      return;
+      console.warn('No songs found for queries:', searchPlans.map(plan => plan.query));
+      return false;
     }
 
     // Add songs to playlist — insert after current position, not append to end
-    const newItems: PlaylistItem[] = allFound.map(song => ({ song, liked: false }));
+    const uniqueSongs = filterUniqueSongs(allFound, playlist);
+    if (uniqueSongs.length === 0) {
+      console.warn('No new songs left after removing duplicates for queries:', queries);
+      return false;
+    }
+
+    const newItems: PlaylistItem[] = uniqueSongs.map(song => ({ song, liked: false }));
     const insertStart = playlistIndex >= 0 ? playlistIndex + 1 : playlist.length;
 
     // Build the new list BEFORE setState (use current state + new items)
@@ -1294,28 +1722,115 @@ export default function App() {
 
     setPlaylist(newList);
     setPlaylistIndex(insertStart);
-    playSongWithFallback(newList, insertStart);
+    playSongWithFallback(newList, insertStart, playbackOnlyOptions);
 
-    console.log(`Added ${allFound.length} songs to playlist`);
+    console.log(`Added ${uniqueSongs.length} songs to playlist`);
+    return true;
   }
 
+  agentEventHandlerRef.current = (event: MoodioAgentEvent) => {
+    const eventKey = `${event.type}:${event.id || event.createdAt}`;
+    if (handledAgentEventsRef.current.has(eventKey)) return;
+    handledAgentEventsRef.current.add(eventKey);
+
+    if (event.type === 'alarm_updated') {
+      const payload = event.payload as Partial<AlarmUpdatedPayload>;
+      const updatedMorningAlarm = payload.alarms?.find((alarm) => alarm.id === 'morning')
+        ?? (payload.alarm?.id === 'morning' ? payload.alarm : null);
+      if (updatedMorningAlarm) {
+        setMorningAlarm(updatedMorningAlarm);
+      }
+      return;
+    }
+
+    if (event.type === 'alarm_fired') {
+      const payload = event.payload as Partial<AlarmFiredPayload>;
+      const alarmDate = getAgentEventDate(payload.time);
+      const text = pickAlarmGreeting(alarmDate);
+      const alarmQueries = getAlarmSearchQueries(alarmDate);
+      addMDMessage(text);
+      if (!audioPrimedRef.current) {
+        addMDMessage('浏览器还没放行自动播放；如果没响，点一下播放键，后面闹铃就顺了。');
+        void primeMoodioAudio().catch((err) => {
+          console.warn('[Agent] Alarm playback was not primed:', err);
+        });
+      }
+      void handleSearchFromLLM(alarmQueries, {
+        stopSpeech: false,
+        waitForSpeech: false,
+        duckDuringSpeech: true,
+        randomizeResults: true,
+      });
+      window.setTimeout(() => {
+        void ttsSpeak(text).catch((err) => {
+          console.warn('[Agent] Failed to speak alarm greeting:', err);
+        });
+      }, 250);
+      return;
+    }
+
+    if (event.type === 'wake_word') {
+      const payload = event.payload as Partial<WakeWordPayload>;
+      const transcript = payload.transcript || '在么在么';
+      const text = '在呢，说。';
+      addMDMessage(text);
+      void (async () => {
+        try {
+          await ttsSpeak(text);
+          await waitForTTSFinish(4000);
+        } catch (err) {
+          console.warn('[Agent] Failed to speak wake-word prompt:', err);
+        } finally {
+          beginVoiceConversationRef.current();
+        }
+      })();
+      console.log('[Agent] Wake word transcript:', transcript);
+    }
+  };
+
   /** Play a song from playlist, auto-fallback to next on failure */
-  async function playSongWithFallback(items: PlaylistItem[], startIndex: number) {
-    // Wait for TTS to finish before starting music
-    await waitForTTSFinish(30000);
+  async function playSongWithFallback(
+    items: PlaylistItem[],
+    startIndex: number,
+    options: PlaybackOptions = {},
+  ) {
+    const requestId = playbackRequestIdRef.current + 1;
+    playbackRequestIdRef.current = requestId;
+    const isCurrentPlaybackRequest = () => playbackRequestIdRef.current === requestId;
+    const {
+      stopSpeech = false,
+      waitForSpeech = true,
+      duckDuringSpeech = false,
+    } = options;
+
+    if (stopSpeech) {
+      ttsStop();
+    }
+    if (waitForSpeech) {
+      await waitForTTSFinish(30000);
+    }
+    if (!isCurrentPlaybackRequest()) return;
 
     for (let i = startIndex; i < items.length; i++) {
-      const song = items[i].song;
+      const song = await enrichSongMetadata(items[i].song);
+      if (!isCurrentPlaybackRequest()) return;
       setIsLoading(true);
       setCurrentSong(song);
+      setPlaylist(prev => prev.map((item) =>
+        item.song.id === song.id ? { ...item, song } : item
+      ));
       setLyrics([]);
       setCurrentLyricIdx(-1);
 
       try {
         const [url, lyricLines] = await Promise.all([
           getSongUrl(song.id),
-          getLyric(song.id),
+          getLyric(song.id).catch((err) => {
+            console.warn('[Lyrics] Failed to load lyrics:', song.name, err);
+            return [] as LyricLine[];
+          }),
         ]);
+        if (!isCurrentPlaybackRequest()) return;
 
         if (!url) {
           if (i < items.length - 1) {
@@ -1334,24 +1849,45 @@ export default function App() {
         audio.currentTime = 0;
         setLyrics(lyricLines);
         setPlaylistIndex(i);
+        if (duckDuringSpeech && ttsIsSpeaking()) {
+          duckMainAudioForSpeech();
+        }
         await audio.play();
+        if (!isCurrentPlaybackRequest()) return;
+        recordPlayback(song);
         setIsLoading(false);
         return;
       } catch (err) {
+        if (!isCurrentPlaybackRequest()) return;
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          console.warn('[Audio] Playback request was interrupted:', song.name, err);
+          return;
+        }
         console.error('playSongWithFallback error:', err);
         // Try refreshing the URL once (may have expired — 20min TTL)
         try {
           const freshUrl = await getSongUrl(song.id);
+          if (!isCurrentPlaybackRequest()) return;
           if (freshUrl) {
             const audio = audioRef.current;
             audio.src = freshUrl;
             audio.currentTime = 0;
             setPlaylistIndex(i);
+            if (duckDuringSpeech && ttsIsSpeaking()) {
+              duckMainAudioForSpeech();
+            }
             await audio.play();
+            if (!isCurrentPlaybackRequest()) return;
+            recordPlayback(song);
             setIsLoading(false);
             return;
           }
-        } catch {
+        } catch (retryErr) {
+          if (!isCurrentPlaybackRequest()) return;
+          if (retryErr instanceof DOMException && retryErr.name === 'AbortError') {
+            console.warn('[Audio] Retry playback request was interrupted:', song.name, retryErr);
+            return;
+          }
           // Refresh also failed, fall through to skip
         }
         if (i < items.length - 1) {
@@ -1370,275 +1906,148 @@ export default function App() {
     if (e.key === 'Enter') handleSendMessage();
   }
 
-  /* ── Voice input (Web Speech API) ── */
-  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const voiceInput = useVoiceInput({
+    isListening,
+    setIsListening,
+    setChatInput,
+    recognitionRef,
+    onPhaseChange: setVoiceInputPhase,
+    onUnsupported: () => {
+      voiceConversationActiveRef.current = false;
+      setVoiceConversationActive(false);
+      const text = '你的浏览器不支持语音输入 😅';
+      addMDMessage(text);
+      void speakScene({
+        scene: 'system.voice_input_unsupported',
+        fallbackText: text,
+      }).catch((err) => {
+        console.warn('[VoiceScene] Failed to play unsupported-voice-input prompt:', err);
+      });
+    },
+    onDenied: () => {
+      voiceConversationActiveRef.current = false;
+      setVoiceConversationActive(false);
+      const text = '麦克风权限被拒绝了，去浏览器设置里开一下';
+      addMDMessage(text);
+      void speakScene({
+        scene: 'system.microphone_denied',
+        fallbackText: text,
+      }).catch((err) => {
+        console.warn('[VoiceScene] Failed to play microphone-denied prompt:', err);
+      });
+    },
+    onTranscriptionError: (err) => {
+      console.warn('[VoiceInput] Transcription failed:', err);
+      voiceConversationActiveRef.current = false;
+      setVoiceConversationActive(false);
+      addMDMessage('语音转文字这边还没接稳，先打字也行。');
+    },
+  });
+  voiceInputStartRef.current = voiceInput.start;
+  voiceInputStopRef.current = voiceInput.stop;
+  beginVoiceConversationRef.current = () => {
+    voiceConversationActiveRef.current = true;
+    setVoiceConversationActive(true);
+    voiceInputStartRef.current();
+  };
 
   const toggleVoiceInput = useCallback(() => {
-    // Stop if already listening
-    if (isListening && recognitionRef.current) {
-      recognitionRef.current.stop();
-      setIsListening(false);
+    if ((isListening || voiceConversationActiveRef.current) && chatInput.trim()) {
+      handleSendMessage();
       return;
     }
 
-    const SpeechRecognitionAPI = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRecognitionAPI) {
-      addMDMessage('你的浏览器不支持语音输入 😅');
+    if (voiceConversationActiveRef.current) {
+      voiceConversationActiveRef.current = false;
+      setVoiceConversationActive(false);
+      if (isListening) voiceInput.stop();
       return;
     }
 
-    const recognition = new SpeechRecognitionAPI();
-    recognition.lang = 'zh-CN';
-    recognition.interimResults = true;
-    recognition.continuous = false;
-    recognition.maxAlternatives = 1;
+    if (voiceInputPhase === 'transcribing') return;
+    voiceInput.toggle();
+  }, [chatInput, isListening, voiceInput, voiceInputPhase]);
 
-    recognition.onstart = () => {
-      setIsListening(true);
-    };
+  useEffect(() => {
+    const handleGlobalVoiceShortcut = (event: KeyboardEvent) => {
+      if (event.key.toLowerCase() !== 'm') return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
 
-    recognition.onresult = (event: any) => {
-      const result = event.results[event.results.length - 1];
-      const transcript = result[0].transcript;
-      setChatInput(transcript);
-
-      // If final result, auto-send
-      if (result.isFinal && transcript.trim()) {
-        // Delay to allow state update
-        setTimeout(() => {
-          const t = new Date();
-          setChatMessages(prev => [
-            ...prev,
-            { id: Date.now(), sender: 'user' as const, text: transcript.trim(), time: `${pad2(t.getHours())}:${pad2(t.getMinutes())}` }
-          ]);
-          setChatInput('');
-          handleLLMChat(transcript.trim());
-        }, 100);
+      const target = event.target;
+      if (target instanceof HTMLElement) {
+        const tagName = target.tagName.toLowerCase();
+        if (tagName === 'input' || tagName === 'textarea' || target.isContentEditable) return;
       }
+
+      event.preventDefault();
+      toggleVoiceInput();
     };
 
-    recognition.onerror = (event: any) => {
-      console.warn('[VoiceInput] Error:', event.error);
-      setIsListening(false);
-      if (event.error === 'not-allowed') {
-        addMDMessage('麦克风权限被拒绝了，去浏览器设置里开一下');
-      }
-    };
-
-    recognition.onend = () => {
-      setIsListening(false);
-    };
-
-    recognitionRef.current = recognition;
-    recognition.start();
-  }, [isListening]);
-
-  const progressPct = duration > 0 ? (currentTime / duration) * 100 : 0;
+    window.addEventListener('keydown', handleGlobalVoiceShortcut);
+    return () => window.removeEventListener('keydown', handleGlobalVoiceShortcut);
+  }, [toggleVoiceInput]);
 
   /* ─── Render ─── */
+  const shouldShowSongVisuals = isPlaying && duration > 0 && !appSpeechMetrics.speaking;
+  const coverBackgroundUrl = shouldShowSongVisuals && currentSong?.album?.picUrl
+    ? currentSong.album.picUrl
+    : '/images/moodio-idle-logo.png';
+
   return (
-    <div className="h-screen bg-black dot-pattern flex justify-center overflow-hidden">
-      <div className="w-full max-w-[400px] h-full flex flex-col px-4 pt-2 pb-2 gap-2">
+    <div className="relative h-screen bg-black flex justify-center overflow-hidden">
+      {coverBackgroundUrl ? (
+        <div
+          className="album-backdrop"
+          style={{ backgroundImage: `url(${coverBackgroundUrl})` }}
+        />
+      ) : (
+        <div className="absolute inset-0 dot-pattern" />
+      )}
+      <div className="album-backdrop-shade" />
 
-        {/* ── Player card (compact) ── */}
-        <section className="bg-white/5 rounded-xl border border-white/10 p-4 flex flex-col gap-2 relative">
+      <div className="relative z-10 moodio-shell">
 
-          {/* Logo row */}
-          <div className="flex items-center justify-between">
-            <button
-              onClick={() => {
-                clearCookie();
-                triggerQRLogin();
-              }}
-              className="font-pixel text-white text-xs tracking-wider hover:text-white/80 transition-colors cursor-pointer"
-              title="Click to login / switch account">
-              MooDio
-            </button>
-            <span className="font-pixel text-white/50 text-[7px] tracking-wider flex-shrink-0">
-              {isLoading ? 'LOADING' : isPlaying ? 'PLAYING' : currentSong ? 'PAUSED' : ''}
-            </span>
-          </div>
+        <PlayerCardView
+          isPlaying={isPlaying}
+          authStatus={authStatus}
+          authNickname={authNickname}
+          authUserId={currentUserId}
+          authPlaylistName={MOODIO_PLAYLIST_NAME}
+          currentSong={currentSong}
+          lyrics={lyrics}
+          currentLyricIdx={currentLyricIdx}
+          playlist={playlist}
+          playlistIndex={playlistIndex}
+          currentTime={currentTime}
+          duration={duration}
+          onLoginSwitch={handleLoginSwitch}
+          onLogout={handleLogout}
+          onRelogin={handleRelogin}
+          onPlayPrev={playPrev}
+          onTogglePlay={togglePlay}
+          onPlayNext={playNext}
+          onToggleLike={toggleLike}
+          onClearUnliked={clearUnliked}
+          onPlayFromPlaylist={playFromPlaylist}
+          onSeek={handleSeek}
+        />
 
-          {/* Display area: lyrics when playing, clock when paused or no song */}
-          {(currentSong && isPlaying)
-            ? <LyricsDisplay
-                lyrics={lyrics}
-                currentIdx={currentLyricIdx}
-                playing={isPlaying}
-              />
-            : <ClockDisplay now={now} />
-          }
-
-          {/* Controls: three-column centered layout */}
-          <div className="flex items-center gap-2">
-            {/* Left: Song info in one horizontal line with marquee */}
-            <div className="flex-1 min-w-0 max-w-[35%] flex items-center">
-              {currentSong ? (
-                <div className="marquee-container w-full" style={{ lineHeight: '1.2' }}>
-                  <MarqueeText
-                    text={`${currentSong.name}  ·  ${currentSong.artists.map(a => a.name).join(' / ')}`}
-                    className="font-dot text-white text-[10px]"
-                  />
-                </div>
-              ) : (
-                <span className="font-dot text-white/20 text-[10px]">MooDio Radio</span>
-              )}
-            </div>
-
-            {/* Center: Main playback controls */}
-            <div className="flex items-center gap-1 flex-shrink-0">
-              <ControlButton label="Previous" onClick={playPrev}
-                icon={<svg width="14" height="14" viewBox="0 0 18 18" fill="currentColor"><rect x="2" y="3" width="2.5" height="12" rx="0.5"/><polygon points="15,3 7,9 15,15"/></svg>}
-              />
-              <PlayPauseButton isPlaying={isPlaying} onClick={togglePlay} />
-              <ControlButton label="Next" onClick={playNext}
-                icon={<svg width="14" height="14" viewBox="0 0 18 18" fill="currentColor"><polygon points="3,3 11,9 3,15"/><rect x="13.5" y="3" width="2.5" height="12" rx="0.5"/></svg>}
-              />
-            </div>
-
-            {/* Right: Like + Playlist buttons */}
-            <div className="flex-1 min-w-0 max-w-[35%] flex items-center justify-end gap-1.5">
-              {/* Like / Favorite button */}
-              <ControlButton
-                label={currentSong && playlist[playlistIndex]?.liked ? 'Unlike' : 'Like'}
-                active={currentSong ? playlist[playlistIndex]?.liked : false}
-                onClick={() => {
-                  if (currentSong && playlistIndex >= 0 && playlistIndex < playlist.length) {
-                    toggleLike(playlistIndex);
-                  }
-                }}
-                icon={
-                  <svg width="14" height="14" viewBox="0 0 16 16"
-                    fill={currentSong && playlist[playlistIndex]?.liked ? 'currentColor' : 'none'}
-                    stroke="currentColor" strokeWidth="1.5">
-                    <path d="M8 13.5s-6-4-6-7.5C2 3.5 3.5 2 5 2c1 0 2 .5 3 1.5C9 2.5 10 2 11 2c1.5 0 3 1.5 3 4 0 3.5-6 7.5-6 7.5z"/>
-                  </svg>
-                }
-              />
-              {/* Playlist toggle button */}
-              <ControlButton label="Playlist" active={showPlaylistPanel}
-                ref={playlistToggleRef}
-                onClick={() => setShowPlaylistPanel(prev => !prev)}
-                icon={
-                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round">
-                    <line x1="2" y1="3" x2="14" y2="3"/>
-                    <line x1="2" y1="7" x2="10" y2="7"/>
-                    <line x1="2" y1="11" x2="8" y2="11"/>
-                    <circle cx="13" cy="10" r="2.5" fill="none"/>
-                  </svg>
-                }
-              />
-            </div>
-          </div>
-
-          {/* Progress bar */}
-          <div className="flex flex-col gap-1">
-            <div className="progress-track h-[2px] cursor-pointer" onClick={handleSeek}>
-              <div className="progress-fill h-full transition-all duration-300" style={{ width: `${progressPct}%` }} />
-            </div>
-            <div className="flex justify-between font-dot text-white/30 text-[10px]">
-              <span>{formatTime(currentTime)}</span>
-              <span>{duration > 0 ? formatTime(duration) : '--:--'}</span>
-            </div>
-          </div>
-
-          {/* ── Playlist floating panel (attached to player card) ── */}
-          {showPlaylistPanel && playlist.length > 0 && (
-            <div ref={playlistPanelRef} className="backdrop-blur-xl bg-black/70 rounded-xl border border-white/15 shadow-2xl max-h-[200px] flex flex-col animate-slide-up">
-              <div className="flex items-center justify-between px-3 py-1.5 border-b border-white/10">
-                <span className="font-pixel text-white/50 text-[7px] tracking-wider">PLAYLIST</span>
-                <div className="flex items-center gap-2">
-                  <span className="font-dot text-white/30 text-[8px]">{playlist.length} 首</span>
-                  {playlist.some(item => !item.liked) && (
-                    <button onClick={clearUnliked}
-                      className="font-dot text-white/30 text-[8px] hover:text-white/70 transition-colors">
-                      🧹 清理
-                    </button>
-                  )}
-                </div>
-              </div>
-              <div className="flex-1 overflow-y-auto px-2 py-1">
-                {playlist.map((item, idx) => (
-                  <div key={`${item.song.id}-${idx}`}
-                    className={`flex items-center gap-2 px-1.5 py-1 rounded-md group cursor-pointer transition-all
-                      ${idx === playlistIndex ? 'bg-white/10' : 'hover:bg-white/5'}`}
-                    onClick={() => { playFromPlaylist(idx); setShowPlaylistPanel(false); }}>
-                    <span className="w-3 text-center flex-shrink-0">
-                      {idx === playlistIndex && isPlaying
-                        ? <span className="inline-block w-2 h-2 rounded-full bg-white on-air-blink" />
-                        : <span className="font-dot text-white/20 text-[8px]">{idx + 1}</span>
-                      }
-                    </span>
-                    <div className="flex-1 min-w-0">
-                      <span className={`font-dot text-[10px] block truncate ${
-                        idx === playlistIndex ? 'text-white' : 'text-white/50'
-                      }`}>{item.song.name}</span>
-                      <span className="font-dot text-white/25 text-[7px] block truncate">
-                        {item.song.artists.map(a => a.name).join(' / ')}
-                      </span>
-                    </div>
-                    <button
-                      onClick={(e) => { e.stopPropagation(); toggleLike(idx); }}
-                      className={`flex-shrink-0 transition-all opacity-60 hover:opacity-100
-                        ${item.liked ? 'text-white' : 'text-white/20'}`}>
-                      <svg width="10" height="10" viewBox="0 0 12 12"
-                        fill={item.liked ? 'currentColor' : 'none'}
-                        stroke="currentColor" strokeWidth="1.2">
-                        <path d="M6 10s-4.5-3-4.5-5.5C1.5 2.5 3 1 4.5 1.5 5.3 1.8 6 2.5 6 2.5s.7-.7 1.5-1C9 1 10.5 2.5 10.5 4.5 10.5 7 6 10 6 10z"/>
-                      </svg>
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* ── Chat window (MD) — expanded with flex-1 ── */}
-        <section className="bg-white/5 rounded-xl border border-white/10 flex flex-col overflow-hidden flex-1 min-h-0">
-          <div className="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-3 min-h-0">
-            {chatMessages.map(msg => (
-              <ChatBubble
-                key={msg.id}
-                message={msg}
-                onSongSelect={handleSongSelect}
-                onAvatarClick={() => { if (tasteProfile) setShowTaste(true); }}
-              />
-            ))}
-            <div ref={chatEndRef}/>
-          </div>
-          <div className="px-3 py-2.5 border-t border-white/10">
-            <div className="flex items-center gap-2 bg-white/5 rounded-full px-4 py-2 border border-white/10">
-              <input
-                type="text"
-                value={chatInput}
-                onChange={e => setChatInput(e.target.value)}
-                onKeyDown={handleChatKeyDown}
-                placeholder="干啥呢，跟我bb两句？"
-                className="flex-1 bg-transparent outline-none font-dot text-sm text-white placeholder:text-white/30"
-              />
-              {/* 🎤 Voice input button */}
-              <button
-                onClick={toggleVoiceInput}
-                className={`flex items-center justify-center w-7 h-7 rounded-full transition-all flex-shrink-0
-                  ${isListening ? 'bg-red-500/40 border border-red-400/60 animate-pulse' : 'bg-white/10 hover:bg-white/15 border border-transparent'}`}
-                title={isListening ? '停止语音输入' : '语音输入'}>
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round"
-                  className={isListening ? 'text-red-300' : 'text-white/70'}>
-                  <rect x="5.5" y="2" width="5" height="7" rx="2.5"/>
-                  <path d="M3 7a5 5 0 0 0 10 0"/>
-                  <line x1="8" y1="12" x2="8" y2="14.5"/>
-                  <line x1="5.5" y1="14.5" x2="10.5" y2="14.5"/>
-                </svg>
-              </button>
-            </div>
-          </div>
-        </section>
-
-        <div className="h-1"/>
+        <ChatPanelView
+          chatMessages={chatMessages}
+          chatEndRef={chatEndRef}
+          tasteProfile={tasteProfile}
+          chatInput={chatInput}
+          isListening={isListening}
+          voiceConversationActive={voiceConversationActive}
+          onSongSelect={handleSongSelect}
+          onOpenTaste={() => setShowTaste(true)}
+          onInputChange={setChatInput}
+          onInputKeyDown={handleChatKeyDown}
+          onToggleVoiceInput={toggleVoiceInput}
+        />
 
         {/* ── QR login modal (only when cookie expired) ── */}
-        <QRLoginModal
+        <QRLoginModalView
           show={showQRLogin}
           qrImg={qrImg}
           qrStatus={qrStatus}
@@ -1646,8 +2055,7 @@ export default function App() {
           onRefresh={triggerQRLogin}
         />
 
-        {/* ── Taste profile modal (MD's taste) ── */}
-        <TasteProfileModal
+        <TasteProfileModalView
           show={showTaste}
           onClose={() => setShowTaste(false)}
           profile={tasteProfile}

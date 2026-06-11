@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: moodio-gateway
+    runtime: node
+    plan: free
+    buildCommand: cd NeteaseCloudMusicApi && npm ci && cd ../moodio && npm ci && npm run build
+    startCommand: cd moodio && node server/render-start.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CORS_ALLOW_ORIGIN
+        value: https://moodio-demo.netlify.app
+      - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: BAIDU_TTS_API_KEY
+        sync: false
+      - key: BAIDU_TTS_SECRET_KEY
+        sync: false
+      - key: MOODIO_SESSION_SECRET
+        generateValue: true

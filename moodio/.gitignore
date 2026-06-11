@@ -2,3 +2,6 @@
 .env.local
 node_modules
 dist
+.moodio-agent
+.codex
+.DS_Store

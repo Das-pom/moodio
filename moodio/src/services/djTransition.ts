@@ -25,7 +25,6 @@ export interface TransitionResult {
 
 /* ─── Config ────────────────────────────────────────────── */
 
-const DEEPSEEK_API_KEY = import.meta.env.VITE_DEEPSEEK_API_KEY || '';
 const DEEPSEEK_BASE_URL = '/llm';
 
 /** 串词 system prompt */
@@ -85,19 +84,14 @@ export async function generateTransition(
   nextSong: SongInfo,
   tasteProfile: MusicTasteProfile | null,
 ): Promise<string> {
-  if (!DEEPSEEK_API_KEY) {
-    // Fallback：简单模板串词
-    return fallbackTransition(prevSong, nextSong);
-  }
-
   const systemPrompt = buildTransitionPrompt(prevSong, nextSong, tasteProfile);
 
   try {
     const resp = await fetch(`${DEEPSEEK_BASE_URL}/chat/completions`, {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${DEEPSEEK_API_KEY}`,
       },
       body: JSON.stringify({
         model: 'deepseek-chat',
